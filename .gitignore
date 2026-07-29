@@ -1,0 +1,22 @@
+# runtime scratch mount - the big private-leak vector
+workspace/*
+!workspace/.gitkeep
+# local secrets / config
+.env
+docker-compose.override.yml
+.claude/
+# installed on first container start
+channel/node_modules/
+__pycache__/
+*.pyc
+# host runtime logs
+host/*.log
+host/*.out
+host/*.err
+# editor / OS junk
+.idea/
+.DS_Store
+# stray credentials - never ship
+*.key
+*.crt
+*.pem

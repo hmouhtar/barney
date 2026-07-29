@@ -1,0 +1,11 @@
+{
+  "name": "barney-channel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "barney-channel": "./server.mjs" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0"
+  }
+}

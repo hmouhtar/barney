@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Barney - a sandboxed Claude Code you drive from your phone by voice.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+C=barney
+compose() { docker compose "$@"; }
+running() { [[ "$(docker inspect -f '{{.State.Running}}' "$C" 2>/dev/null)" == "true" ]]; }
+ensure_up() { running || { echo "[barney] starting container..."; compose up -d; }; }
+
+# Tailscale runs as ONE autostarted daemon, started by the entrypoint via
+# container/tailscale.sh (userspace networking, node-owned socket + state in
+# /workspace/.tailscale). It comes up with the container -- no host-side start
+# needed. The `barney tailscale` command below only handles first-time login.
+# Trade-off of node-ownership: the in-container agent can reconfigure Tailscale;
+# accepted for always-on autostart. See container/tailscale.sh.
+TS_SOCK=/workspace/.tailscale/tailscaled.sock
+
+usage() {
+  cat <<'EOF'
+barney - sandboxed Claude Code, driven by voice from your phone
+
+  barney build            Build the image
+  barney up               Start the container
+  barney login            Sign in to Claude Code inside the sandbox
+  barney auth-voice       Sign in to VoiceMode Connect (one-time OAuth)
+  barney voice [--force]  Start the voice session - then pick up your phone
+  barney screen           Watch and click along with Barney's Chrome (noVNC)
+  barney tailscale        Put the sandbox on your tailnet for phone SSH (login once)
+  barney attach           Watch/type into the running session (detach: ctrl-b d)
+  barney claude           Interactive Claude in the sandbox, no voice
+  barney shell            Bash shell in the sandbox
+  barney tail             Print what the voice session is doing right now
+  barney status           Show container + session state
+  barney stop             Stop the voice session
+  barney down             Stop and remove the container (home volume persists)
+  barney restart          Restart - applies Barney's edits to config/startup scripts
+  barney rebuild          Rebuild the image and recreate the container
+  barney nuke             Delete the container AND its home volume (full reset)
+EOF
+}
+
+case "${1:-help}" in
+  build)   compose build ;;
+  up)      compose up -d && echo "[barney] up" ;;
+
+  tailscale)
+    ensure_up
+    if ! docker exec "$C" which tailscaled >/dev/null 2>&1; then
+      echo "[barney] tailscale is not in the image yet - run './barney rebuild' first"
+      exit 1
+    fi
+    # The daemon is already up (entrypoint). This just logs it into your tailnet
+    # the first time; runs as node against the node-owned socket.
+    echo "[barney] If a login URL appears below, open it, sign in, then wait here."
+    docker exec -it "$C" tailscale --socket="$TS_SOCK" up --ssh --hostname=barney
+    IP=$(docker exec "$C" tailscale --socket="$TS_SOCK" ip -4 2>/dev/null || true)
+    echo
+    echo "[barney] The sandbox is on your tailnet as 'barney' (${IP:-no IP yet})."
+    echo "[barney] From your phone (Tailscale app connected, any SSH client):"
+    echo
+    echo "  ssh node@barney        # or: ssh node@${IP:-<tailscale ip>}"
+    echo
+    echo "[barney] Then: 'tmux attach -t voice' to join the live session, or"
+    echo "[barney] 'claude --dangerously-skip-permissions' for a fresh one."
+    ;;
+
+  login)
+    ensure_up
+    echo "[barney] Sign in below. If the browser redirect doesn't land, copy the"
+    echo "[barney] code from the browser and paste it at the prompt."
+    docker exec -it "$C" claude
+    ;;
+
+  auth-voice)
+    # Runs on the HOST, not in the container. mcp-remote binds its OAuth
+    # callback to loopback; inside the container that loopback is unreachable
+    # from your browser no matter what Docker publishes. So authenticate here,
+    # where localhost really is the browser's localhost, then copy the token in.
+    ensure_up
+    pkill -f "mcp-remote https" 2>/dev/null || true
+    echo "[barney] Open the URL below, sign in, then come back."
+    echo "[barney] Press ctrl-c once it reports a connection."
+    echo
+    npx -y mcp-remote https://voicemode.dev/mcp 3334 || true
+    if [[ -d "$HOME/.mcp-auth" ]]; then
+      docker exec "$C" rm -rf /home/node/.mcp-auth
+      docker cp "$HOME/.mcp-auth" "$C:/home/node/.mcp-auth"
+      docker exec -u root "$C" chown -R node:node /home/node/.mcp-auth
+      echo "[barney] token copied into the sandbox"
+    else
+      echo "[barney] no token found - auth did not complete"
+    fi
+    ;;
+
+  voice)
+    ensure_up
+    shift
+    docker exec "$C" /usr/local/bin/barney-session.sh "$@"
+    # Claude shows two one-time consent prompts on launch (bypass permissions,
+    # development channels). Answer them so the session comes up hands-free.
+    sleep 12
+    for _ in 1 2 3; do
+      pane=$(docker exec "$C" tmux capture-pane -p -t voice 2>/dev/null || true)
+      if grep -q "Yes, I accept" <<<"$pane"; then
+        docker exec "$C" tmux send-keys -t voice Down; sleep 1
+        docker exec "$C" tmux send-keys -t voice Enter; sleep 6
+      elif grep -q "local development" <<<"$pane"; then
+        docker exec "$C" tmux send-keys -t voice Enter; sleep 6
+      else
+        break
+      fi
+    done
+    # Reuse a running tunnel; start one otherwise.
+    URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log 2>/dev/null | head -1)
+    if ! pgrep -f "cloudflared tunnel" >/dev/null 2>&1 || [[ -z "$URL" ]]; then
+      rm -f /tmp/cf.log
+      nohup cloudflared tunnel --url http://localhost:8790 > /tmp/cf.log 2>&1 &
+      disown
+      sleep 10
+      URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+    fi
+    TOKEN="${BARNEY_TOKEN:-}"
+    echo
+    echo "[barney] Open this on your phone:"
+    echo
+    echo "  ${URL:-<tunnel failed - check /tmp/cf.log>}/?token=$TOKEN"
+    echo
+    echo "[barney] Hold the button, talk, release. Watch along with: ./barney attach"
+    ;;
+
+  screen)
+    ensure_up
+    docker exec "$C" /usr/local/bin/desktop.sh >/dev/null 2>&1 || true
+    URL="http://localhost:6080/vnc.html?autoconnect=1&resize=scale"
+    echo "[barney] watch and click along with Chrome: $URL"
+    open "$URL" 2>/dev/null || true
+    ;;
+
+  attach)  ensure_up; docker exec -it "$C" tmux attach -t voice ;;
+  claude)  ensure_up; docker exec -it "$C" claude --dangerously-skip-permissions ;;
+  shell)   ensure_up; docker exec -it "$C" bash ;;
+  tail)    docker exec "$C" tmux capture-pane -p -t voice -S -60 ;;
+
+  status)
+    if running; then
+      echo "container: running"
+      if docker exec "$C" tmux has-session -t voice 2>/dev/null; then
+        echo "voice session: running"
+      else
+        echo "voice session: stopped"
+      fi
+      if docker exec "$C" pgrep -x tailscaled >/dev/null 2>&1; then
+        echo "tailscale: running (ssh node@barney)"
+      else
+        echo "tailscale: not running"
+      fi
+    else
+      echo "container: stopped"
+    fi
+    ;;
+
+  stop)    docker exec "$C" tmux kill-session -t voice 2>/dev/null \
+             && echo "[barney] voice session stopped" \
+             || echo "[barney] no voice session running" ;;
+  down)    compose down ;;
+  restart) # re-runs entrypoint: re-syncs config/hooks and Barney's edits to
+           # startup scripts (tailscale autostarts there too). For server.mjs/
+           # app.html use `voice --force`.
+           docker restart "$C" >/dev/null \
+             && echo "[barney] restarted - run './barney voice' to resume the call" ;;
+  rebuild) compose build && compose up -d --force-recreate && echo "[barney] rebuilt" ;;
+  nuke)
+    read -rp "Delete the container and ALL sandbox state (auth, history)? [y/N] " a
+    [[ "$a" == "y" ]] && compose down -v && echo "[barney] nuked" || echo "aborted"
+    ;;
+
+  *) usage ;;
+esac

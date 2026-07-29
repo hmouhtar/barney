@@ -1,0 +1,67 @@
+services:
+  barney:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: barney:latest
+    container_name: barney
+    init: true
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+    shm_size: 1gb          # Chrome crashes on the default 64MB /dev/shm
+
+    # Privileged: lets Barney run its OWN Docker daemon inside (Docker-in-Docker)
+    # so it can build images and spin up per-project stacks. Rootless nesting is
+    # blocked by Docker Desktop's kernel, so this is the working path. It grants
+    # power WITHIN the Docker Desktop Linux VM, NOT on your Mac -- the Mac is
+    # still reachable only through the explicit bind mounts below. Accepted
+    # trade-off: the in-container agent is no longer locked out of root.
+    privileged: true
+
+    volumes:
+      # Barney's scratch workspace.
+      - ./workspace:/workspace
+      # His ENTIRE source, live-mounted, so he can rewrite himself and a restart
+      # (not a rebuild) applies it. This includes the `barney` CLI and this very
+      # compose file -- the steering wheel. An agent with permissions skipped can
+      # edit anything in here; `barney` runs on the HOST, so review before you
+      # invoke it. The runtime reads from this mount, not from the baked image.
+      - .:/workspace/src
+      # Claude Code auth, MCP config, shell history, caches. Survives rebuilds.
+      - barney-home:/home/node
+      # Barney's inner Docker images/state on a named volume: persists across
+      # restarts (no re-pulling) and keeps its storage off the overlay rootfs.
+      - barney-docker-lib:/var/lib/docker
+      # Tailscale node identity (root-owned). Survives rebuilds so you only
+      # log the container into the tailnet once. See `barney tailscale`.
+      - barney-tailscale:/var/lib/tailscale
+      # Projects mounted in place: they stay at their host path AND appear here,
+      # so edits sync both ways. A symlink can't do this -- its target path
+      # doesn't exist inside the container; a bind mount actually crosses over.
+      # - ${HOME}/path/to/your-project:/workspace/your-project   # mount your own project into the sandbox
+
+    ports:
+      # Phone endpoint (barney-channel). Token-gated; the tunnel exposes it.
+      - "127.0.0.1:8790:8790"
+      # noVNC - watch and click along with Chrome at http://localhost:6080/vnc.html
+      - "127.0.0.1:6080:6080"
+
+    environment:
+      # Gates everything the channel serves: page, WebSocket, /tts, /progress.
+      - BARNEY_TOKEN=${BARNEY_TOKEN:-}
+      - DISPLAY=:99
+      # Left empty on purpose. OAuth in a headless container can't refresh (a
+      # known Claude Code limitation) and setup-tokens get revoked, so instead a
+      # host LaunchAgent (com.barney.authsync -> ~/.barney/barney-auth-sync.sh,
+      # sourced from host/) mirrors the Mac's always-fresh Keychain token into
+      # /home/node/.claude/.credentials.json every ~20 min, keeping Barney on the
+      # Max plan. Set this only to force a specific token; empty = file creds.
+      - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}
+
+    command: ["sleep", "infinity"]
+
+volumes:
+  barney-home:
+  barney-tailscale:
+  barney-docker-lib:

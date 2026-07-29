@@ -1,0 +1,900 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Barney</title>
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, system-ui, sans-serif;
+    background: #0d1117; color: #e6edf3;
+    height: 100dvh; display: flex; flex-direction: column;
+    -webkit-user-select: none; user-select: none;
+  }
+  header {
+    padding: 14px 18px; display: flex; align-items: center; gap: 10px;
+    border-bottom: 1px solid #21262d; font-weight: 600;
+  }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: #f85149; }
+  #dot.on { background: #3fb950; }
+  #dot.talk { background: #d29922; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .4 } }
+  #status { font-size: 13px; color: #8b949e; font-weight: 400; margin-left: auto; }
+  /* Fixed status bar: live mic level + what Claude is doing, updated in place so
+     it never scrolls the conversation the way the old per-second debug notes did. */
+  #hud {
+    display: flex; align-items: center; gap: 10px; padding: 7px 16px;
+    border-bottom: 1px solid #21262d; font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  #hud .pill { display: flex; align-items: center; gap: 6px; }
+  #hud .claude { flex: 1; min-width: 0; }
+  #claudeDot { width: 8px; height: 8px; border-radius: 50%; background: #6e7681; flex: none; }
+  #claudeDot.work { background: #d29922; animation: pulse 1s infinite; }
+  #claudeState { color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #micState { color: #8b949e; }
+  #micState.rec { color: #f85149; }
+  #micState.spk { color: #d29922; }
+  #meter { width: 84px; height: 6px; background: #161b22; border-radius: 3px; overflow: hidden; flex: none; }
+  #meterFill { height: 100%; width: 0; background: #3fb950; transition: width .06s linear; }
+  #meterFill.rec { background: #f85149; }
+  #log {
+    flex: 1; overflow-y: auto; padding: 16px; display: flex;
+    flex-direction: column; gap: 10px;
+  }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 16px; font-size: 15px; line-height: 1.4; }
+  .me    { align-self: flex-end; background: #1f6feb; border-bottom-right-radius: 4px; }
+  .bot   { align-self: flex-start; background: #21262d; border-bottom-left-radius: 4px; }
+  .sys   { align-self: center; color: #8b949e; font-size: 12px; }
+  /* machinery reporting itself: visible at a glance, never read aloud */
+  .note  {
+    align-self: flex-start; max-width: 92%; padding: 4px 10px;
+    background: none; color: #6e7681; font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    border-left: 2px solid #30363d; border-radius: 0;
+  }
+  /* Build version, shown right in the UI so a stale cached page is obvious at a
+     glance -- no digging through logs to discover Safari served old code. */
+  #ver { font-size: 11px; color: #6e7681; font-family: ui-monospace, Menlo, monospace; }
+  footer { padding: 12px 16px 24px; display: flex; flex-direction: column; gap: 10px; }
+  #textrow { display: flex; gap: 8px; }
+  #textin {
+    flex: 1; min-width: 0; padding: 12px 14px; border-radius: 22px;
+    border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 16px;
+  }
+  #textin:focus { outline: none; border-color: #1f6feb; }
+  #send {
+    padding: 0 18px; border: none; border-radius: 22px;
+    background: #1f6feb; color: #fff; font-size: 15px; font-weight: 600;
+  }
+  #send:disabled { opacity: .4; }
+  #microw { display: flex; justify-content: center; align-items: center; gap: 16px; }
+  #mic {
+    width: 76px; height: 76px; border-radius: 50%; border: none;
+    background: #21262d; color: #e6edf3; font-size: 32px;
+    transition: background .15s, transform .1s;
+  }
+  #mic.live { background: #da3633; transform: scale(1.08); }
+  #mic:disabled { opacity: .4; }
+  #hf {
+    padding: 10px 16px; border-radius: 22px; border: 1px solid #30363d;
+    background: #161b22; color: #8b949e; font-size: 14px; font-weight: 600;
+    transition: background .15s, color .15s, border-color .15s;
+  }
+  #hf.on { background: #238636; border-color: #238636; color: #fff; }
+  #hf.on.speaking { background: #d29922; border-color: #d29922; animation: pulse 1.2s infinite; }
+  #hf:disabled { opacity: .4; }
+</style>
+</head>
+<body>
+<header>
+  <span id="dot"></span> Barney
+  <span id="ver"></span>
+  <span id="status">connecting…</span>
+</header>
+<div id="hud">
+  <span class="pill claude"><span id="claudeDot"></span><span id="claudeState"> - </span></span>
+  <span class="pill"><span id="micState">mic off</span></span>
+  <div id="meter"><div id="meterFill"></div></div>
+</div>
+<div id="log"></div>
+<footer>
+  <form id="textrow" autocomplete="off">
+    <input id="textin" type="text" placeholder="Type a message…" enterkeyhint="send">
+    <button id="send" type="submit" disabled>Send</button>
+  </form>
+  <div id="microw">
+    <button id="hf" type="button" disabled>Hands-free: off</button>
+    <button id="mic" disabled>🎙️</button>
+  </div>
+</footer>
+<script>
+(() => {
+  const TOKEN = '__TOKEN__'
+  // Bump on every change to the audio path. Safari caches this page hard, and
+  // we wasted several rounds debugging a stale build that was quietly ignoring
+  // the fix we'd just shipped. If the build in the boot line isn't the one you
+  // just wrote, nothing else you're reading is true.
+  const BUILD = 'handsfree-vad-1'
+  const $ = (id) => document.getElementById(id)
+  const logEl = $('log'), dot = $('dot'), status = $('status'), mic = $('mic')
+  const textin = $('textin'), sendBtn = $('send'), hfBtn = $('hf')
+  const micStateEl = $('micState'), meterFill = $('meterFill')
+  const claudeStateEl = $('claudeState'), claudeDot = $('claudeDot')
+
+  // The fixed status bar. Updated in place -- never appends to the conversation.
+  function hudMic(label, kind) {         // kind: '' | 'rec' | 'spk'
+    micStateEl.textContent = 'mic ' + label
+    micStateEl.className = kind || ''
+  }
+  function hudLevel(rms, recording) {
+    const pct = Math.max(0, Math.min(100, (rms / 0.15) * 100))
+    meterFill.style.width = pct + '%'
+    meterFill.className = recording ? 'rec' : ''
+  }
+  // What Claude itself is doing, pushed from the server ('idle' | 'working').
+  function hudClaude(state, detail) {
+    claudeStateEl.textContent = state === 'working'
+      ? (detail ? 'working - ' + detail : 'working…')
+      : (state || 'idle')
+    claudeDot.className = state === 'working' ? 'work' : ''
+  }
+  $('ver').textContent = BUILD   // visible build tag: instantly spot a stale page
+
+  const add = (cls, text) => {
+    const d = document.createElement('div')
+    d.className = 'msg ' + cls
+    d.textContent = text
+    logEl.appendChild(d)
+    logEl.scrollTop = logEl.scrollHeight
+  }
+
+  // Audio on iOS fails invisibly -- no error, no event, just silence, which is
+  // indistinguishable from Barney having nothing to say. So the audio path
+  // narrates every step of itself on screen.
+  //
+  // With ?debug=1 those lines also reach Claude, riding in as `utterance`s
+  // because the running server predates the `diag` message type and drops it.
+  // That means each one starts a turn and hijacks whatever Barney was asking --
+  // indispensable while hunting a silent bug, unusable the rest of the time. So:
+  // a flag, not a default.
+  const DEBUG = new URLSearchParams(location.search).has('debug')
+  // Playback diagnostics must NEVER go up the wire. They are caused BY Barney
+  // speaking, and they arrive as utterances -- so Barney speaks, the page
+  // reports it, that report starts a new turn, Barney speaks again. An infinite
+  // conversation with himself. Only lines caused by the USER (the mic path) are
+  // safe to send.
+  const diag = (text) => {
+    add('note', '🔊 ' + text)
+    // Route to the server's diag LOG (readable off-device), not as an utterance
+    // that would start a Barney turn. The server appends type:'diag' to a file.
+    if (!DEBUG) return
+    try { if (wsReady) ws.send(JSON.stringify({ type: 'diag', text })) } catch {}
+  }
+  // Once per page load, not once per reconnect -- the socket drops and re-opens
+  // routinely, and each boot line arrives at Claude as an utterance, hijacking
+  // whatever it was about to ask.
+  let booted = false
+  const bootDiag = () => {
+    if (booted) return
+    booted = true
+    diag(
+      'boot: build=' + BUILD +
+      ' audioSession=' + (navigator.audioSession ? navigator.audioSession.type : 'unsupported') +
+      ' ua=' + (navigator.userAgent.match(/(CriOS|FxiOS|Version)\/[\d.]+/) || ['?'])[0],
+    )
+  }
+
+  // ---------------------------------------------------------------- one tab
+  // The server broadcasts to EVERY connected page, so a forgotten tab is not
+  // harmless: it plays Barney's voice, it answers his questions with its own
+  // debug chatter, and above all it calls getUserMedia when the mic is pressed.
+  // Two tabs contending for one microphone is a mic that works a couple of times
+  // and then goes dead -- which is exactly what it did, and it silently poisoned
+  // an evening of testing. So the newest tab wins and every older one stands
+  // down. Cross-tab claim via localStorage; it fires in the OTHER tabs only.
+  const TAB = String(Math.random()).slice(2)
+  let retired = false
+  function retire() {
+    if (retired) return
+    retired = true
+    try { ws.close() } catch {}
+    wsReady = false
+    dot.className = ''
+    status.textContent = 'inactive tab'
+    mic.disabled = true; sendBtn.disabled = true; hfBtn.disabled = true
+    try { hfStop() } catch {}
+    add('sys', 'Another Barney tab took over. This one is now idle - close it.')
+    try { audioEl.pause() } catch {}
+  }
+  addEventListener('storage', (e) => {
+    if (e.key === 'barney-tab' && e.newValue && e.newValue !== TAB) retire()
+  })
+  try { localStorage.setItem('barney-tab', TAB) } catch {}
+
+  // ---------------------------------------------------------------- ws
+  let ws, wsReady = false
+  function connect() {
+    if (retired) return
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+    ws = new WebSocket(`${proto}://${location.host}/?token=${TOKEN}`)
+    ws.onopen = () => {
+      wsReady = true; dot.className = 'on'; status.textContent = 'connected'; mic.disabled = false; sendBtn.disabled = false
+      hfBtn.disabled = !hasMedia
+      bootDiag()   // only now can diag() reach the server
+    }
+    ws.onclose = () => {
+      if (retired) return
+      wsReady = false; dot.className = ''; status.textContent = 'reconnecting…'; mic.disabled = true; sendBtn.disabled = true
+      // Leave hands-free running across a socket blip -- the mic loop is local and
+      // the socket re-opens on its own; only a real retire() tears it down.
+      setTimeout(connect, 1500)
+    }
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data)
+      // 'speak' is Barney talking to you - it comes out of the speaker.
+      // 'note' is the machinery reporting itself - screen only, never spoken.
+      if (msg.type === 'speak') { add('bot', msg.text); speak(msg.text) }
+      if (msg.type === 'note') add('note', msg.text)
+      // Something you said on the OTHER door (Telegram). Shown, never spoken.
+      if (msg.type === 'you') add('me', msg.text)
+      // Live agent status for the HUD -- what Claude is doing right now.
+      if (msg.type === 'status') hudClaude(msg.state, msg.detail)
+    }
+  }
+  connect()
+
+  // ---------------------------------------------------------------- tts
+  // Kokoro runs in the container and sounds human. If it's down, fall back to
+  // the browser's robotic voice rather than going silent.
+  //
+  // iOS gates audio behind a user gesture, and it grants that permission to an
+  // *element*, not to the page. Constructing `new Audio()` per reply therefore
+  // produced a fresh, never-unlocked element every time, played from a
+  // WebSocket callback with no gesture anywhere on the stack. Safari let it
+  // slide once the mic button had been pressed; Chrome on iOS did not, and
+  // Barney went completely silent -- messages on screen, nothing in the
+  // speaker. So: ONE element, unlocked on the first tap, reused forever.
+  // The audio session is set ONCE, to 'auto', and then left completely alone.
+  //
+  // Every attempt to be cleverer than this made things worse. A 'playback'
+  // override starves the mic outright -- that category has no audio input, so
+  // the recognizer captures silence and reports no error. A 'play-and-record'
+  // override fixes the mic and sends Barney's voice to the earpiece instead of
+  // the speaker. Flipping between them per mode fixed both and then wedged the
+  // AudioContext, which can only be revived inside a user gesture, which a
+  // WebSocket reply is not.
+  //
+  // 'auto' means "WebKit, you work it out": an audible <audio> element computes
+  // a playback category on its own, and a live capture computes a recording one.
+  // That is what we want, and it is the baseline we measure everything else from.
+  const session = (type) => { try { if (navigator.audioSession) navigator.audioSession.type = type } catch {} }
+  session('auto')
+
+  // Output goes through an <audio> ELEMENT, not the Web Audio API. This is the
+  // hard-won bit, so it is worth stating plainly:
+  //
+  //   Starting iOS speech recognition INTERRUPTS the page's AudioContext. The
+  //   system recognizer takes the audio session and Web Audio is suspended
+  //   underneath it. A suspended context can only be revived from inside a user
+  //   gesture -- and Barney's replies arrive on a WebSocket, which is not one.
+  //   So resume() simply never returned, forever, on every single reply after
+  //   the very first. That was the "resume timed out" we chased for an hour.
+  //
+  //   Waking it on pointerup doesn't help either: the recognizer releases the
+  //   session AFTER the finger lifts, so the interruption lands once the gesture
+  //   is already gone.
+  //
+  // A media element has no such problem. It carries its own unlock permanently,
+  // survives the recognizer taking the mic, and needs no running context. Chunks
+  // are fetched as blobs so we can still render ahead while the previous one
+  // plays. Dropping Web Audio is also what makes flipping the audio session per
+  // mode safe again: a session change interrupts an AudioContext into a suspend
+  // it can never resume from, but it merely pauses an element.
+  const audioEl = new Audio()
+  audioEl.preload = 'auto'
+  const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA='
+  let unlocked = false
+
+  // HALF-DUPLEX (output side): Barney never plays while the mic is held. speak()
+  // early-returns while `holding` is true, so his voice can't talk over your
+  // recording. The old iOS "audio route wedges the recognizer" fight is gone --
+  // capture is now getUserMedia + MediaRecorder, which coexists with <audio>
+  // playback (video calls do exactly this) -- so all we keep is this courtesy
+  // suppression; the text still lands on screen either way.
+
+  const idle = () => { dot.className = wsReady ? 'on' : '' }
+
+  // Barge-in: silence the element so Barney stops when you cut him off. A plain
+  // pause is enough -- getUserMedia does not care what the media element is doing.
+  function releaseAudio() {
+    try { audioEl.pause() } catch {}
+  }
+
+  // Must run inside a real user gesture (pointerdown), or iOS ignores it.
+  function unlockAudio() {
+    if (unlocked) return
+    unlocked = true
+    audioEl.src = SILENCE
+    audioEl.play().then(
+      () => diag('audio unlocked'),
+      // AbortError just means the clip got cut short -- play() was still CALLED
+      // inside the gesture, which is what iOS actually keys the permission off.
+      (e) => {
+        if (e.name === 'AbortError') { diag('audio unlocked (clip cut)'); return }
+        unlocked = false
+        diag('unlock failed: ' + [e.name, e.message].filter(Boolean).join(': '))
+      },
+    )
+    try { speechSynthesis.speak(new SpeechSynthesisUtterance('')) } catch {}
+  }
+
+  function speakBrowser(text) {
+    speechSynthesis.cancel()
+    const u = new SpeechSynthesisUtterance(text)
+    u.rate = 1.05
+    const vs = speechSynthesis.getVoices()
+    u.voice = vs.find(v => v.name.includes('Samantha')) ||
+              vs.find(v => v.lang.startsWith('en') && v.localService) || null
+    dot.className = 'talk'
+    u.onend = u.onerror = idle
+    speechSynthesis.speak(u)
+  }
+
+  const withTimeout = (p, ms, what) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(what + ' timed out')), ms)),
+  ])
+
+  // Kokoro synthesizes at roughly 0.2x realtime on this CPU: a 1300-character
+  // reply takes ~15 SECONDS to render before a single word comes out. Sent as
+  // one blob that is both a dead-air eternity and a fetch timeout.
+  //
+  // So speak in sentences. Render the first chunk (fast -- it's short), start
+  // playing it, and render the rest while it plays. Time-to-first-word drops
+  // from ~15s to under a second, and no single request is ever long enough to
+  // time out. Kokoro is comfortably faster than realtime, so the pipeline stays
+  // ahead of the speaker and it sounds continuous.
+  // Chunks GROW. Time-to-first-word is set entirely by how long the FIRST chunk
+  // takes to render, so the opener is kept tiny -- one short sentence, rendered
+  // in well under a second. After that, playback is buying us time: each chunk
+  // plays for ~5x as long as the next one takes to render, so later chunks can
+  // be big without ever starving the speaker. Small first, large after, is
+  // strictly better than a uniform size at both ends.
+  //
+  // Chunks also stay SMALL, not just small-at-the-start. Kokoro returns
+  // uncompressed 24kHz WAV -- about 48KB per second of speech -- so a 240-char
+  // chunk is a 600KB download that takes ~2.5s to synthesize. Pushed through the
+  // tunnel to a phone, those big slow requests failed outright (a hard 502 that
+  // survived a retry, while the same text succeeded instantly inside the
+  // container). Capping the size keeps every request quick and every payload
+  // modest, which costs nothing: even 140-char chunks render ~4x faster than
+  // they play, so the pipeline still never starves.
+  const CHUNK_SIZES = [60, 110, 140]
+  const sizeFor = (i) => CHUNK_SIZES[Math.min(i, CHUNK_SIZES.length - 1)]
+
+  function chunkText(text) {
+    const out = []
+    let cur = ''
+    const limit = () => sizeFor(out.length)
+    const flush = () => { if (cur.trim()) { out.push(cur.trim()); cur = '' } }
+    // Split on sentence ends; fall back to commas for runaway sentences.
+    for (const part of String(text).trim().split(/(?<=[.!?])\s+/)) {
+      for (const piece of part.length > limit() ? part.split(/(?<=,)\s+/) : [part]) {
+        if (cur && (cur + ' ' + piece).length > limit()) { flush(); cur = piece }
+        else cur = cur ? cur + ' ' + piece : piece
+      }
+    }
+    flush()
+    return out
+  }
+
+  // Fetch one chunk as a blob URL the <audio> element can play. Fetching (rather
+  // than pointing src straight at /tts) is what lets us render ahead.
+  //
+  // Requests are SERIALIZED, and retried with backoff.
+  //
+  // Barney is reached over a Cloudflare quick tunnel, and those 502 under
+  // concurrent load. Prefetching chunk i+1 while chunk i was still downloading
+  // put two requests in flight and reliably produced "tts 502" -- while the very
+  // same chunks, fetched one at a time inside the container, all succeeded in
+  // about a second each. So: never more than one request on the wire. We lose
+  // nothing, because rendering only has to keep ahead of PLAYBACK (~4x slower),
+  // not of the other download.
+  let chain = Promise.resolve()
+  const serialize = (fn) => {
+    const next = chain.then(fn, fn)
+    chain = next.catch(() => {})   // one chunk's failure must not poison the queue
+    return next
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+  async function fetchChunk(chunk) {
+    let last
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const r = await withTimeout(
+          fetch(`/tts?token=${TOKEN}&text=${encodeURIComponent(chunk)}`), 30000, 'fetch')
+        if (!r.ok) {
+          // WHOSE 502 is this? Barney's proxy says "tts failed"; Cloudflare
+          // serves an HTML error page. The status code alone can't tell them
+          // apart, and we burned an hour theorising instead of just looking.
+          const body = await r.text().catch(() => '')
+          const who = /cloudflare|cf-ray|error code/i.test(body) ? 'CLOUDFLARE' : 'barney'
+          throw new Error(`tts ${r.status} from ${who}: ${body.replace(/\s+/g, ' ').slice(0, 80)}`)
+        }
+        return URL.createObjectURL(await r.blob())
+      } catch (e) {
+        last = e
+        diag(`chunk failed (${e.message}), retry ${attempt + 1}/2`)
+        await sleep(300 * (attempt + 1))   // give the tunnel a moment to recover
+      }
+    }
+    throw last
+  }
+
+  const render = (chunk) => serialize(() => fetchChunk(chunk))
+
+  // Play one blob through the element, resolving when it ends (or is cut off).
+  //
+  // Barge-in is a normal ending, not a failure. Interrupting tears the element
+  // down (`removeAttribute('src')` + `load()`), which fires `error` with a NULL
+  // error code and `emptied` -- so the old code reported a scary "element error
+  // null" every single time you cut Barney off, and, worse, a mid-clip pause
+  // fires NEITHER `ended` NOR `error`, so this promise never settled at all: the
+  // speak() awaiting it hung forever, holding its listeners and leaking its
+  // prefetched blob. Settle on any of the endings, and only call it a failure if
+  // the element actually reports an error code.
+  let cutClip = null          // settles the clip currently playing, if any
+  const playClip = (url) => new Promise((resolve, reject) => {
+    const settle = (err) => {
+      if (!cutClip) return    // already settled
+      cutClip = null
+      audioEl.removeEventListener('ended', onEnd)
+      audioEl.removeEventListener('error', onErr)
+      URL.revokeObjectURL(url)
+      err ? reject(err) : resolve()
+    }
+    const onEnd = () => settle()
+    const onErr = () => {
+      // Only a real decode/network fault has an error code. Tearing the element
+      // down on barge-in also fires `error`, with a NULL code -- not a failure.
+      const code = audioEl.error && audioEl.error.code
+      settle(code ? new Error('element error ' + code) : undefined)
+    }
+    cutClip = settle          // hush() calls this: a paused clip fires nothing
+    audioEl.addEventListener('ended', onEnd)
+    audioEl.addEventListener('error', onErr)
+    audioEl.src = url
+    audioEl.play().catch((e) => { if (e.name === 'AbortError') settle() })
+  })
+
+  // Bumped by hush(). Any in-flight speak() whose turn no longer matches has
+  // been barged in on, and bails instead of playing over the top of whatever
+  // came next.
+  let turn = 0
+  let lastText = ''
+
+  async function speak(text) {
+    // HALF-DUPLEX, output side: never play while the mic is held. Playing over a
+    // live recording wedges the iOS audio route and deafens the recognizer for
+    // the rest of the session -- this is exactly what killed run 2 in the field
+    // log. The text is already on screen (added by onmessage), so nothing is
+    // lost but the voice, and Barney will answer the new utterance anyway.
+    if (holding) { diag('reply suppressed: mic is live'); idle(); return }
+    // Hands-free, same courtesy: never play over a turn you're actively recording.
+    // Once you stop, Barney answers the utterance we just shipped anyway.
+    if (HF.on && HF.state === 'recording') { diag('reply held: you are talking'); return }
+    hush()
+    const mine = turn
+    lastText = text
+    // Duck while listening for a voice barge-in. iOS ignores element volume (it's
+    // read-only there), so this only helps on desktop; on iOS the raised VAD
+    // threshold during playback is what stops Barney triggering himself.
+    try { audioEl.volume = HF.on ? DUCK_VOLUME : 1 } catch {}
+    if (HF.on) hfSetState('speaking')
+    dot.className = 'talk'
+    let spokenAny = false
+    try {
+      const chunks = chunkText(text)
+      diag(`speaking ${chunks.length} chunk(s), ${text.length} chars`)
+
+      // Render chunk i+1 while chunk i is still playing.
+      let pending = render(chunks[0])
+      // A barged-in reply abandons a chunk it already fetched. Revoke it, or
+      // every interruption strands a WAV blob in memory for the rest of the call.
+      const dropPending = () => {
+        if (pending) pending.then(URL.revokeObjectURL).catch(() => {})
+        pending = null
+      }
+      for (let i = 0; i < chunks.length; i++) {
+        const current = pending
+        pending = i + 1 < chunks.length ? render(chunks[i + 1]) : null
+        const url = await current
+        if (mine !== turn) { URL.revokeObjectURL(url); dropPending(); return }
+        await playClip(url)
+        spokenAny = true
+        if (mine !== turn) { dropPending(); return }
+      }
+      // Free the route the instant Barney stops, so a press that follows finds
+      // it already released and needs only a short settle, not a full recovery.
+      releaseAudio()
+      diag('playback ended (route released)')
+      if (HF.on) hfSetState('listening'); else idle()
+    } catch (e) {
+      if (mine !== turn) return            // an abandoned turn's error is not news
+      releaseAudio()
+      if (HF.on) hfSetState('listening'); else idle()
+      // Never fail silently -- silence is indistinguishable from Barney having
+      // nothing to say, and that hid earlier bugs for a long time. Print name
+      // AND message: printing only the name turned "tts 502" into a bare "Error".
+      diag('play failed: ' + [e.name, e.message].filter(Boolean).join(': '))
+      // Only fall back if NOTHING was heard. Falling back mid-reply made the
+      // browser voice re-read the message from the top, over the top of the
+      // chunks already playing -- which is why words sounded like they repeated.
+      if (!spokenAny) speakBrowser(text)
+    }
+  }
+
+  // Silence whatever is playing - the output half of barge-in.
+  function hush() {
+    // Invalidate the in-flight reply as well as the audible one. Stopping the
+    // current buffer isn't enough now that a reply is a QUEUE of chunks -- the
+    // next one would just start playing over whatever interrupted it.
+    turn++
+    speechSynthesis.cancel()
+    // Fully RELEASE the route, not just pause: a paused element keeps the
+    // playback route and the recognizer that starts next captures a wedged one.
+    releaseAudio()
+    // A paused/released clip fires neither `ended` nor a coded `error`, so its
+    // playClip would hang forever -- stranding the speak() awaiting it and
+    // leaking its blob. Settle it by hand.
+    if (cutClip) cutClip()
+  }
+  speechSynthesis.getVoices() // warm the voice list; some browsers load lazily
+
+  // ---------------------------------------------------------------- stt
+  // Hold-to-talk, SERVER-SIDE transcription. The browser's own recognizer
+  // (webkitSpeechRecognition) is gone: on iOS it fought the <audio> element for
+  // the one audio route and went permanently deaf after a reply played. So we
+  // capture raw audio with getUserMedia + MediaRecorder -- which coexists with
+  // playback (every video call proves it) -- and POST the clip to the channel
+  // server's token-gated /stt route, which proxies to a loopback Whisper. The
+  // transcript comes back as plain text and goes up the wire as an 'utterance',
+  // exactly like a typed line.
+  const hasMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)
+  if (!hasMedia) { add('sys', 'No microphone capture in this browser. Type instead.'); mic.disabled = true }
+
+  // iOS Safari records audio/mp4; Chrome records webm/opus. Hardcoding a type
+  // the platform can't produce makes the MediaRecorder constructor throw, so we
+  // probe. Whisper decodes whatever it's handed (PyAV/ffmpeg), so the container
+  // is immaterial as long as recording actually starts.
+  function pickMime() {
+    const S = window.MediaRecorder && MediaRecorder.isTypeSupported
+    if (!S) return ''            // old MediaRecorder: no probe, use the default
+    for (const m of ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']) {
+      try { if (MediaRecorder.isTypeSupported(m)) return m } catch {}
+    }
+    return ''                    // nothing matched: construct with no options
+  }
+
+  let holding = false            // speak() reads this: no playback while recording
+  let stream = null              // the live getUserMedia capture, released on stop
+  let recorder = null            // the MediaRecorder over that stream
+  let chunks = []                // dataavailable blobs for the current clip
+  let clipMime = ''              // mime the recorder actually used, for the Blob
+
+  // Fully let go of the microphone. Leaving tracks live keeps the mic indicator
+  // on and can starve the next capture, so we always stop every track.
+  function dropStream() {
+    if (!stream) return
+    try { for (const t of stream.getTracks()) t.stop() } catch {}
+    stream = null
+  }
+
+  async function startRec() {
+    if (holding || !hasMedia) return
+    holding = true
+    hush()                    // barge-in: shut Barney up first
+    unlockAudio()             // the tap is our one chance to unlock playback
+    mic.classList.add('live')
+    let s
+    try {
+      // The getUserMedia call is async; the permission prompt (first time) can
+      // outlast a quick tap. Grab the stream, THEN check we're still held.
+      s = await navigator.mediaDevices.getUserMedia({ audio: true })
+    } catch (e) {
+      holding = false
+      mic.classList.remove('live')
+      diag('mic: getUserMedia ' + (e && e.name ? e.name : e))
+      add('sys', 'Microphone blocked. Allow mic access in Safari settings, or type below.')
+      return
+    }
+    // Released during the await (finger already lifted, or another tab took
+    // over): don't leave a capture running with nobody listening.
+    if (!holding) { try { for (const t of s.getTracks()) t.stop() } catch {} return }
+    stream = s
+    chunks = []
+    clipMime = pickMime()
+    try {
+      recorder = clipMime ? new MediaRecorder(stream, { mimeType: clipMime })
+                          : new MediaRecorder(stream)
+    } catch (e) {
+      // A rejected mimeType should never reach here (we probed), but if the
+      // constructor still balks, fall back to the no-options default once.
+      try { recorder = new MediaRecorder(stream); clipMime = '' }
+      catch (e2) { holding = false; mic.classList.remove('live'); dropStream(); diag('mic: MediaRecorder ' + e2.name); return }
+    }
+    clipMime = recorder.mimeType || clipMime
+    recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data) }
+    recorder.onstop = onRecStop
+    recorder.onerror = (ev) => diag('mic: recorder error ' + ((ev.error && ev.error.name) || ''))
+    try { recorder.start() } catch (e) { holding = false; mic.classList.remove('live'); dropStream(); diag('mic: start ' + e.name); return }
+    diag('mic: recording (' + (clipMime || 'default') + ')')
+  }
+
+  function stopRec() {
+    if (!holding) return
+    holding = false
+    mic.classList.remove('live')
+    // recorder may be null if we're still inside getUserMedia's await -- in that
+    // case the post-await `!holding` check tears the stream down instead.
+    if (recorder && recorder.state !== 'inactive') { try { recorder.stop() } catch {} }
+    else dropStream()
+  }
+
+  // Recording finished: release the mic, bundle the clip, ship it to Whisper.
+  async function onRecStop() {
+    dropStream()                 // let go of the mic the instant we're done
+    const type = clipMime || (chunks[0] && chunks[0].type) || 'audio/mp4'
+    const blob = new Blob(chunks, { type })
+    chunks = []
+    recorder = null
+    if (!blob.size) { diag('mic: no audio captured'); return }
+    await sendClip(blob, 'mic')
+  }
+
+  // POST a recorded clip to Whisper and, if it transcribed to words, send it up
+  // the wire as an utterance. Shared by hold-to-talk and hands-free; `tag` just
+  // labels the diagnostics so the two paths are distinguishable in the log.
+  async function sendClip(blob, tag) {
+    diag(tag + ': got ' + Math.round(blob.size / 1024) + 'kb, transcribing')
+    let text
+    try {
+      const r = await fetch('/stt?token=' + TOKEN, { method: 'POST', body: blob })
+      if (!r.ok) { diag(tag + ': stt ' + r.status); add('sys', 'Transcription failed (' + r.status + '). Try again or type.'); return }
+      text = (await r.text()).trim()
+    } catch (e) {
+      diag(tag + ': stt error ' + (e && e.name ? e.name : e))
+      add('sys', 'Could not reach transcription. Try again or type.')
+      return
+    }
+    if (text) {
+      diag(tag + ': heard "' + text.slice(0, 40) + '"')
+      add('me', text)
+      if (wsReady) ws.send(JSON.stringify({ type: 'utterance', text }))
+    } else {
+      diag(tag + ': no words in audio')
+    }
+  }
+
+  // Leaving the page (backgrounded / tab switch) counts as releasing the button.
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopRec() })
+  mic.addEventListener('pointerdown', (e) => { e.preventDefault(); startRec() })
+  mic.addEventListener('pointerup', stopRec)
+  mic.addEventListener('pointercancel', stopRec)
+  mic.addEventListener('contextmenu', (e) => e.preventDefault())
+
+  // Safety net: Barney often speaks before the mic is ever pressed (he greets
+  // you, or a cron job wakes him). Any tap anywhere buys us the gesture.
+  document.addEventListener('pointerdown', unlockAudio)
+
+  // Text fallback: type to Barney when voice is being difficult. Same wire path
+  // as a transcript -- an 'utterance' over the socket -- so the server treats a
+  // typed line exactly like a spoken one.
+  $('textrow').addEventListener('submit', (e) => {
+    e.preventDefault()
+    const text = textin.value.trim()
+    if (!text || !wsReady) return
+    add('me', text)
+    ws.send(JSON.stringify({ type: 'utterance', text }))
+    textin.value = ''
+  })
+
+  // ---------------------------------------------------------------- hands-free
+  // No-tap, continuous conversation -- the ChatGPT-voice feel. The mic stays open
+  // and an energy VAD decides when you start and stop talking. It is FULL-DUPLEX:
+  // the mic keeps listening WHILE Barney speaks, so you cut him off by voice. The
+  // browser's echo cancellation (requested on the stream below) is what keeps his
+  // own voice out of the mic; where it leaks, the raised threshold during playback
+  // (VAD_SPEAK_EXTRA) stops him triggering a false turn.
+  //
+  // Everything here is deliberately simple and tunable -- energy RMS, no model,
+  // no downloads, works on every browser. If iOS's AEC turns out to leak badly we
+  // tune the constants; if it can't be tamed we fall back to half-duplex (mute the
+  // mic during playback), which never had an echo problem in the first place.
+
+  const VAD_INTERVAL       = 40     // ms between mic energy samples (~25 Hz)
+  const VAD_SILENCE_MS     = 1000   // trailing silence that ends your turn
+  const VAD_MIN_SPEECH_MS  = 180    // sound must last this long to count as speech
+  const VAD_FLOOR_FACTOR   = 3.0    // speech = adaptive noise floor * this ...
+  const VAD_MIN_THRESH     = 0.018  // ... but never quieter than this (RMS, 0..1)
+  const VAD_SPEAK_EXTRA    = 2.4    // during Barney's playback, demand this much more
+  const DUCK_VOLUME        = 0.55   // desktop-only; iOS ignores element volume
+
+  const HF = {
+    on: false, state: 'off',            // off | listening | recording | speaking
+    stream: null, ac: null, analyser: null, data: null, timer: null,
+    recorder: null, recChunks: [], recMime: '', discard: false,
+    speechFrames: 0, silenceFrames: 0, voiceFrames: 0, noiseFloor: 0.01,
+  }
+  const framesFor = (ms) => Math.max(1, Math.round(ms / VAD_INTERVAL))
+
+  function hfSetState(s) {
+    HF.state = s
+    hfBtn.classList.toggle('speaking', s === 'speaking')
+    if (!HF.on) { hudMic('off'); return }
+    if (s === 'listening')      { dot.className = 'on';   status.textContent = 'listening…'; hudMic('listening') }
+    else if (s === 'recording') { dot.className = 'talk'; status.textContent = 'hearing you…'; hudMic('recording', 'rec') }
+    else if (s === 'speaking')  { dot.className = 'talk'; status.textContent = 'speaking…'; hudMic('listening', 'spk') }
+  }
+
+  // Fresh recorder per utterance: a MediaRecorder start->stop is one valid
+  // container, so segmenting means a new session each turn. The persistent stream
+  // is NOT torn down between turns -- only when hands-free is switched off.
+  function hfStartRecorder() {
+    HF.recChunks = []
+    HF.recMime = pickMime()
+    try {
+      HF.recorder = HF.recMime ? new MediaRecorder(HF.stream, { mimeType: HF.recMime })
+                               : new MediaRecorder(HF.stream)
+    } catch (e) {
+      try { HF.recorder = new MediaRecorder(HF.stream); HF.recMime = '' }
+      catch (e2) { diag('hf: recorder ' + e2.name); return }
+    }
+    HF.recMime = HF.recorder.mimeType || HF.recMime
+    HF.recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) HF.recChunks.push(ev.data) }
+    HF.recorder.onstop = hfOnStop
+    try { HF.recorder.start() } catch (e) { diag('hf: start ' + e.name) }
+  }
+  function hfStopRecorder() {
+    if (HF.recorder && HF.recorder.state !== 'inactive') { try { HF.recorder.stop() } catch {} }
+  }
+  async function hfOnStop() {
+    const type = HF.recMime || (HF.recChunks[0] && HF.recChunks[0].type) || 'audio/mp4'
+    const blob = new Blob(HF.recChunks, { type })
+    HF.recChunks = []
+    HF.recorder = null
+    if (HF.discard) { HF.discard = false; return }   // it was just a noise blip
+    if (!blob.size) return
+    await sendClip(blob, 'hf')
+  }
+
+  // Speech onset while idle/speaking -> open a recording (barging in on Barney if
+  // he's talking). We already saw `speechFrames` of onset; carry them so a clip
+  // that's mostly onset still counts as real at the end.
+  function hfBeginTurn(bargeIn) {
+    if (bargeIn) { hush(); diag('hf: barge-in') }
+    hfSetState('recording')
+    HF.voiceFrames = HF.speechFrames
+    HF.silenceFrames = 0
+    hfStartRecorder()
+  }
+  // Trailing silence ended the turn. Real speech ships; a blip is dropped so a
+  // cough or a door doesn't wake Barney.
+  function hfEndTurn(discard) {
+    HF.discard = !!discard
+    if (discard) diag('hf: dropped (too short)')
+    HF.speechFrames = HF.silenceFrames = HF.voiceFrames = 0
+    hfSetState('listening')
+    hfStopRecorder()
+  }
+
+  function hfTick() {
+    if (!HF.on || !HF.analyser) return
+    HF.analyser.getFloatTimeDomainData(HF.data)
+    let sum = 0
+    for (let i = 0; i < HF.data.length; i++) { const v = HF.data[i]; sum += v * v }
+    const rms = Math.sqrt(sum / HF.data.length)
+
+    const speaking = HF.state === 'speaking'
+    let thresh = Math.max(VAD_MIN_THRESH, HF.noiseFloor * VAD_FLOOR_FACTOR)
+    if (speaking) thresh *= VAD_SPEAK_EXTRA
+    const voice = rms > thresh
+
+    // Live level to the HUD, in place -- this replaces the old per-second debug
+    // notes that flooded the conversation.
+    hudLevel(rms, HF.state === 'recording')
+
+    if (HF.state === 'recording') {
+      if (voice) { HF.voiceFrames++; HF.silenceFrames = 0 }
+      else {
+        HF.silenceFrames++
+        if (HF.silenceFrames >= framesFor(VAD_SILENCE_MS)) {
+          hfEndTurn(HF.voiceFrames < framesFor(VAD_MIN_SPEECH_MS))
+        }
+      }
+      return
+    }
+
+    // listening or speaking: watch for a speech onset.
+    if (voice) {
+      HF.speechFrames++
+      // Idle: open on the very first frame, so we don't clip the first word.
+      // During playback: demand sustained speech so AEC residual can't self-trigger.
+      const need = speaking ? framesFor(VAD_MIN_SPEECH_MS) : 1
+      if (HF.speechFrames >= need) hfBeginTurn(speaking)
+    } else {
+      HF.speechFrames = 0
+      // Adapt to the room's noise floor only when nobody's talking.
+      if (!speaking) HF.noiseFloor = Math.min(0.05, HF.noiseFloor * 0.97 + rms * 0.03)
+    }
+  }
+
+  async function hfStart() {
+    if (HF.on || !hasMedia) return
+    unlockAudio()                       // the toggle tap is our gesture
+    let s
+    try {
+      // echoCancellation is the whole ballgame for voice barge-in; the other two
+      // clean the input Whisper sees.
+      s = await navigator.mediaDevices.getUserMedia({ audio: {
+        echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+    } catch (e) {
+      diag('hf: getUserMedia ' + (e && e.name ? e.name : e))
+      add('sys', 'Microphone blocked. Allow mic access in Safari settings.')
+      return
+    }
+    HF.stream = s
+    try {
+      HF.ac = new (window.AudioContext || window.webkitAudioContext)()
+      try { await HF.ac.resume() } catch {}
+      const src = HF.ac.createMediaStreamSource(s)
+      HF.analyser = HF.ac.createAnalyser()
+      HF.analyser.fftSize = 1024
+      HF.data = new Float32Array(HF.analyser.fftSize)
+      src.connect(HF.analyser)          // analyser only -- never to destination,
+    } catch (e) {                       // or the mic would echo out the speaker
+      diag('hf: audioctx ' + (e && e.name ? e.name : e))
+      hfStop(); return
+    }
+    HF.on = true
+    HF.noiseFloor = 0.01; HF.speechFrames = HF.silenceFrames = HF.voiceFrames = 0
+    hfBtn.classList.add('on'); hfBtn.textContent = 'Hands-free: on'
+    mic.disabled = true                 // one capture path at a time
+    hfSetState('listening')
+    add('sys', 'Hands-free on - just talk, no button. Talk over Barney to cut him off. Tap the toggle to stop.')
+    diag('hf: on (' + (HF.recMime || pickMime() || 'default') + ')')
+    HF.timer = setInterval(hfTick, VAD_INTERVAL)
+  }
+
+  function hfStop() {
+    if (!HF.on && !HF.stream) return
+    HF.on = false
+    if (HF.timer) { clearInterval(HF.timer); HF.timer = null }
+    hfStopRecorder()
+    try { if (HF.stream) for (const t of HF.stream.getTracks()) t.stop() } catch {}
+    HF.stream = null
+    try { if (HF.ac) HF.ac.close() } catch {}
+    HF.ac = null; HF.analyser = null; HF.data = null
+    try { audioEl.volume = 1 } catch {}
+    hfBtn.classList.remove('on', 'speaking'); hfBtn.textContent = 'Hands-free: off'
+    hfBtn.disabled = !(wsReady && hasMedia)
+    mic.disabled = !wsReady
+    HF.state = 'off'
+    hudMic('off'); hudLevel(0, false)
+    dot.className = wsReady ? 'on' : ''
+    status.textContent = wsReady ? 'connected' : status.textContent
+  }
+
+  hfBtn.addEventListener('click', () => { HF.on ? hfStop() : hfStart() })
+
+  add('sys', 'Hold the button to talk, turn on hands-free, or type below.')
+})()
+</script>
+</body>
+</html>
