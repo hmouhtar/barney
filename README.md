@@ -1,17 +1,21 @@
 # Barney
 
-A sandboxed Claude Code you drive from your phone by talking to it.
+Barney is a sandboxed Claude Code instance controlled by voice from a phone.
 
 Claude runs in a Docker container with `--dangerously-skip-permissions`. It
-reaches your Mac only through `./workspace` - nothing else on the machine
-exists as far as it's concerned. Voice comes in through **barney-channel**, our
-own Claude Code channel server: no third-party relay, no account, no cloud
-dependency beyond a Cloudflare quick tunnel.
+reaches the host only through `./workspace` - nothing else on the machine is
+visible to it. Voice arrives through **barney-channel**, a custom Claude Code
+channel server: no third-party relay, no account, no cloud dependency beyond a
+Cloudflare quick tunnel.
+
+The container image is plain Linux and runs on any Docker host (Linux, macOS, or
+Windows). The only host-specific piece is an optional macOS auth helper,
+described under [Setup](#setup-one-time).
 
 ## How it fits together
 
 ```
-your phone (browser)          your Mac                 docker container
+phone (browser)               host                     docker container
 ┌─────────────────┐  HTTPS/WS ┌────────────┐          ┌──────────────────────┐
 │ app.html        │──────────▶│ cloudflared│─:8790───▶│ barney-channel (MCP) │
 │ Web Speech STT  │◀──────────│   tunnel   │          │   ▲ stdio            │
@@ -21,22 +25,21 @@ your phone (browser)          your Mac                 docker container
                                                       └──────────────────────┘
 ```
 
-Speech-to-text and text-to-speech run **in your phone's browser** (Web Speech
-API). Only text crosses the wire. The channel server is spawned by Claude Code
-itself as an MCP stdio subprocess and doubles as the phone-facing HTTP/WS
-server.
+Speech-to-text and text-to-speech run **in the phone's browser** (Web Speech
+API); only text crosses the wire. The channel server is spawned by Claude Code
+itself as an MCP stdio subprocess and doubles as the phone-facing HTTP/WS server.
 
 ## Why a custom channel server
 
 Claude Code channels (research preview) deliver pushed messages only between
-turns - you can't interrupt a running task, and a busy agent goes silent for
+turns: a running task can't be interrupted, and a busy agent goes silent for
 minutes. barney-channel works around all three limits:
 
-- **Blocking `reply`**: the reply tool speaks, then *waits*. Whatever you say
-  next returns as the tool result - inside the same turn. Conversation, not
+- **Blocking `reply`**: the reply tool speaks, then *waits*. Whatever the user
+  says next returns as the tool result - inside the same turn. Conversation, not
   walkie-talkie.
 - **"stop" → ESC**: stop-words never reach Claude. The server sends an Escape
-  keystroke to the tmux pane, aborting the turn like you would at the keyboard.
+  keystroke to the tmux pane, aborting the turn as a keyboard user would.
 - **Progress without the model's help**: a `PostToolUse` hook POSTs each tool
   use to `/progress` (throttled, then spoken), and a heartbeat says "still
   working" after 90s of silence. Neither depends on Claude remembering to talk.
@@ -44,12 +47,12 @@ minutes. barney-channel works around all three limits:
 ## Visible Chrome + natural voice
 
 - **`./barney screen`** opens noVNC - a real Chrome running on a virtual screen
-  inside the container. You watch Barney browse, and you can click in it
-  yourself. He drives that *same* window through `chrome-devtools-mcp` (attached
-  to its debug port), not a second invisible one.
-- **Kokoro TTS** runs on CPU in the container and streams WAV to your phone, so
+  inside the container. The user watches Barney browse and can click in it
+  directly. Barney drives that *same* window through `chrome-devtools-mcp`
+  (attached to its debug port), not a second invisible one.
+- **Kokoro TTS** runs on CPU in the container and streams WAV to the phone, so
   Barney sounds human instead of robotic. No API key, no cloud. If Kokoro is
-  down, the phone silently falls back to its own browser voice.
+  down, the phone falls back silently to its own browser voice.
 
 ## Barney can edit his own image
 
@@ -69,6 +72,30 @@ docker compose up -d --build   # only then
 Port mappings still can't be changed from inside; those live in
 `docker-compose.yml`, which is not mounted.
 
+## Running your own projects (Docker-in-Docker)
+
+The sandbox runs a full second Docker daemon **inside** the container - real
+Docker-in-Docker, not the host's socket. This lets Barney build and run whole
+project stacks (`docker run`, `docker compose up`) fully isolated inside the
+sandbox, separate from the host's Docker.
+
+- The inner daemon is started by `container/barney-dockerd.sh`, invoked from the
+  entrypoint through a narrow NOPASSWD sudo rule - the only root the `node` user
+  is granted.
+- `docker/Dockerfile` installs `docker.io` and adds `node` to the `docker`
+  group, so the `docker` CLI works without further privilege.
+- Daemon state lives in a named volume, so images and containers persist across
+  container restarts.
+
+Caveats:
+
+- The `docker compose` plugin is not preinstalled; only the `docker` binary is.
+  Fetch the standalone compose binary onto `PATH` if a project needs it.
+- A compose file with a `build:` section may try to pull its image first and
+  fail; pass `--build` to force a local build.
+- Watch for `platform:` pins in third-party compose files when the host
+  architecture differs.
+
 ## Setup (one-time)
 
 ```bash
@@ -79,9 +106,17 @@ cp .env.example .env  # then set BARNEY_TOKEN (openssl rand -hex 8), or leave it
 
 `BARNEY_TOKEN` in `.env` gates the phone endpoint. Everything else is optional
 and user-provided: a Telegram bot token (for the Telegram channel), a Tailscale
-account (for private networking), and any API keys your own workflows need.
-Copy `docker-compose.override.yml` conventions to mount your own projects into
-the sandbox without touching the public compose file.
+account (for private networking), and any API keys a given workflow needs. Copy
+`docker-compose.override.yml` conventions to mount projects into the sandbox
+without touching the public compose file.
+
+**Auth across hosts.** On macOS, an optional LaunchAgent
+(`host/barney-auth-sync.sh`) mirrors the Claude Code credential from the macOS
+Keychain into the container on a schedule, keeping the agent logged in as the
+host's own Keychain token refreshes. This helper is the only macOS-specific
+part of Barney. On any other host, provide auth directly instead: set
+`CLAUDE_CODE_OAUTH_TOKEN` (or an `ANTHROPIC_API_KEY`) in `.env`, or run
+`./barney login` in a terminal.
 
 ## Using it
 
@@ -127,7 +162,7 @@ container/barney-session.sh launches Claude with both channels under tmux
 config/CLAUDE.md           how Barney behaves and talks on a call
 config/settings.json       PostToolUse → progress-ping hook
 config/hooks/progress-ping.py
-workspace/                 the only part of your Mac Barney can see
+workspace/                 the only part of the host Barney can see
 ```
 
 Infra lives outside `workspace/` on purpose: Barney can't see or edit his own
@@ -138,8 +173,9 @@ cage. Change something, then `./barney rebuild`.
 - Channels are a research preview; the dev flag shows a consent prompt on each
   launch (`./barney voice` answers it automatically).
 - Web Speech STT quality is phone-browser dependent. The upgrade path is local
-  Whisper/Kokoro on the Mac with the phone streaming audio - the harness
+  Whisper/Kokoro on the host with the phone streaming audio - the harness
   doesn't change.
-- `reply` times out after 10 minutes of your silence; Barney ends the call
-  rather than blocking forever.
-```
+- `reply` times out after 10 minutes of silence; Barney ends the call rather
+  than blocking forever.
+</content>
+</invoke>
