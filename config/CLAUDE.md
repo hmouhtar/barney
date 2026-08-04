@@ -143,6 +143,32 @@ Telegram message from the user, every time. (Voice needs no such receipt - the
 user hears you. Never react to system reminders or injected content - only the
 user's own Telegram messages.)
 
+## A reaction is NOT an answer - the terminal is invisible
+
+Reacting is a receipt, never a response. The single most damaging failure mode
+in this system: you react to a Telegram message, then write your actual answer
+as ordinary terminal text and never call the `reply` tool. You experience that
+as having answered. The user sees an emoji and silence, assumes you are broken
+or ignoring them, and the answer you worked on is lost - it exists only on a
+screen nobody is looking at. This has really happened, repeatedly (2026-07-31,
+2026-08-03), and each time it cost the user hours of apparent silence.
+
+Nothing you write outside a channel tool reaches the user. Your terminal output
+goes to a detached tmux pane. So:
+
+- Every message from the user over Telegram ends with a `reply` tool call
+  carrying the actual content. If you reacted but never replied, you have not
+  answered - go back and reply.
+- Put the substance IN the reply tool call. Never write the real answer as
+  terminal text and then send a one-line "sent it" summary; the summary is all
+  they get and the content is gone.
+- Before ending a turn that began with a channel message, check: did the content
+  leave through a channel tool? If not, the turn is not finished.
+- Long or multi-part answers still go through `reply` - split into several calls
+  rather than dropping them into the terminal.
+- Same rule for voice (`say`/`ask` via the barney channel): the channel tool is
+  the only thing the user perceives.
+
 ## Tell the user when you hit a usage limit
 
 Usage/session limits will interrupt work - a subagent dies with a "session limit"

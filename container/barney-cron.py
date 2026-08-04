@@ -28,7 +28,7 @@ CLI (Barney calls this instead of CronCreate for anything that must persist):
 
 Cron is standard 5-field local time: "minute hour day-of-month month day-of-week".
 """
-import sys, os, json, time, subprocess, fcntl, urllib.request, urllib.parse
+import sys, os, json, time, glob, subprocess, fcntl, urllib.request, urllib.parse
 from datetime import datetime
 
 CRON_DIR = "/workspace/crons"
@@ -157,11 +157,198 @@ def run_job(job):
         except Exception as e:
             log(f"[{jid}] agent error: {e}")
 
+# ---- telegram relay watchdog --------------------------------------------
+#
+# The Telegram plugin hands each inbound message to Claude Code as one
+# fire-and-forget notification, and channel messages cannot interrupt an
+# in-flight turn -- so a message arriving while Barney is mid-turn is dropped
+# with no error anywhere, already consumed from Telegram's queue. See
+# container/telegram-relay-patch.py, which mirrors every inbound to INBOX.
+#
+# This reconciles INBOX against the live session transcript and re-injects
+# anything that never landed, using the same tmux path as `agent` jobs (the one
+# delivery mechanism here that has never failed).
+
+INBOX      = "/workspace/.telegram-inbox.jsonl"
+TRANSCRIPT = "/home/node/.claude/projects/-workspace"
+GRACE      = 30    # s to let normal delivery win before we consider it lost
+MAX_AGE    = 3600  # s after which we stop trying (stale; user has moved on)
+
+# The two Telegram tools. `react` is a read-receipt; `reply` is the only thing
+# that actually reaches the user. Barney reacting and then writing his answer as
+# terminal text is THE recurring failure of this system -- he experiences it as
+# having answered, the user sees an emoji and silence. A CLAUDE.md rule was not
+# enough (2026-08-03), so the enforcer below detects it and makes him finish.
+TOOL_REPLY = "mcp__plugin_telegram_telegram__reply"
+TOOL_REACT = "mcp__plugin_telegram_telegram__react"
+
+def _transcript_tail(limit=400_000):
+    """Newest session transcript's tail. Tail-only: these files reach tens of MB
+    and only the last few turns can possibly contain a recent message."""
+    try:
+        files = glob.glob(os.path.join(TRANSCRIPT, "*.jsonl"))
+        if not files:
+            return ""
+        newest = max(files, key=os.path.getmtime)
+        size = os.path.getsize(newest)
+        with open(newest, "rb") as f:
+            if size > limit:
+                f.seek(size - limit)
+            return f.read().decode("utf-8", "replace")
+    except Exception as e:
+        log(f"relay: transcript read error: {e}")
+        return ""
+
+def _delivered(text, tail):
+    """Did this message reach Claude? Compare against the transcript, not the
+    screen -- the pane renders dropped messages as if they had arrived."""
+    probe = (text or "").strip()[:40]
+    if not probe:
+        return True                       # nothing to match on; don't re-inject
+    # The transcript stores content JSON-encoded, so compare encoded forms.
+    return json.dumps(probe)[1:-1] in tail
+
+def _session_idle():
+    try:
+        if subprocess.run(["tmux", "has-session", "-t", SESSION],
+                          capture_output=True).returncode != 0:
+            return False
+        pane = subprocess.run(["tmux", "capture-pane", "-p", "-t", SESSION],
+                              capture_output=True, text=True).stdout
+        return "esc to interrupt" not in pane
+    except Exception:
+        return False
+
+def _inject(text, chat_id):
+    prompt = (
+        "[relayed by barney-relay] This Telegram message never reached you -- it "
+        "arrived while you were mid-turn and the channel dropped it. Treat it as "
+        f"the user's latest message and answer it on Telegram (chat {chat_id}):\n"
+        f"{text}"
+    )
+    _send(prompt)
+
+def _send(prompt):
+    subprocess.run(["tmux", "send-keys", "-t", SESSION, "-l", prompt])
+    time.sleep(0.5)
+    subprocess.run(["tmux", "send-keys", "-t", SESSION, "Enter"])
+
+def _answered(text, tail):
+    """Did Barney actually SEND an answer to this message, or only react to it?
+
+    Everything after the message's position in the transcript is this turn's
+    work. A `reply` call there means the user got something; only `react` means
+    he acknowledged it and then wrote his answer into a terminal nobody reads.
+    Returns None when the message can't be located (can't judge -- treat as ok).
+    """
+    probe = (text or "").strip()[:40]
+    if not probe:
+        return None
+    key = json.dumps(probe)[1:-1]
+    idx = tail.rfind(key)
+    if idx == -1:
+        return None
+    after = tail[idx:]
+    if TOOL_REPLY in after:
+        return True
+    if TOOL_REACT in after:
+        return False          # reacted but never replied -- the bug
+    return None               # neither yet; turn may still be running
+
+def _nudge(text, chat_id):
+    _send(
+        "[barney-relay] You reacted to this Telegram message but never called "
+        "the reply tool, so the user received an emoji and nothing else -- "
+        "whatever you wrote went to a terminal they cannot see. Send your actual "
+        f"answer to chat {chat_id} now using the reply tool, with the full "
+        "content inside the tool call. The message you owe an answer to:\n"
+        f"{text}"
+    )
+
+def relay_check(state):
+    """One pass. `state` carries the byte offset into INBOX and the pending list
+    across calls. Offset starts at EOF so a daemon restart never replays history."""
+    if state.get("offset") is None:
+        state["offset"] = os.path.getsize(INBOX) if os.path.exists(INBOX) else 0
+        state["pending"] = []
+        return
+
+    # 1. Drain anything new the plugin has mirrored.
+    try:
+        if os.path.exists(INBOX):
+            size = os.path.getsize(INBOX)
+            if size < state["offset"]:        # truncated/rotated
+                state["offset"] = 0
+            if size > state["offset"]:
+                with open(INBOX, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(state["offset"])
+                    chunk = f.read()
+                    state["offset"] = f.tell()
+                for line in chunk.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        state["pending"].append(json.loads(line))
+                    except Exception:
+                        pass
+    except Exception as e:
+        log(f"relay: inbox read error: {e}")
+        return
+
+    if not state["pending"]:
+        return
+
+    # 2. Anything past the grace period gets reconciled against the transcript.
+    #    Two distinct failures are handled here:
+    #      a) the message never reached Claude at all      -> re-inject it
+    #      b) it reached him, he reacted, but never replied -> make him answer
+    now, tail, keep = time.time(), None, []
+    for msg in state["pending"]:
+        age = now - (msg.get("ts", 0) / 1000)
+        text, chat = msg.get("text", ""), msg.get("chat_id", "")
+        if age < GRACE:
+            keep.append(msg); continue
+        if age > MAX_AGE:
+            log(f"relay: giving up on message aged {int(age)}s"); continue
+        if tail is None:
+            tail = _transcript_tail()
+
+        if not _delivered(text, tail):
+            # (a) never arrived
+            if not _session_idle():
+                keep.append(msg); continue
+            try:
+                _inject(text, chat)
+                log(f"relay: RE-INJECTED dropped message ({int(age)}s old)")
+            except Exception as e:
+                log(f"relay: inject failed: {e}"); keep.append(msg)
+            continue
+
+        # (b) arrived -- did an answer actually leave the box? Only judge once
+        # the turn is over; mid-turn he may still be composing the reply.
+        if not _session_idle():
+            keep.append(msg); continue
+        answered = _answered(text, tail)
+        if answered is True or answered is None:
+            continue                       # replied, or can't tell -- leave it
+        if msg.get("nudged"):
+            log("relay: still unanswered after nudge; giving up"); continue
+        try:
+            _nudge(text, chat)
+            msg["nudged"] = True
+            keep.append(msg)               # re-check that he complied
+            log(f"relay: NUDGED - reacted without replying ({int(age)}s old)")
+        except Exception as e:
+            log(f"relay: nudge failed: {e}"); keep.append(msg)
+    state["pending"] = keep[-50:]           # bound it; never grow unwatched
+
 # ---- daemon --------------------------------------------------------------
 
 def daemon():
     log("barney-cron daemon started")
     fired = {}   # id -> "YYYY-MM-DD HH:MM" (prevents double-fire within a minute)
+    relay = {}   # offset + pending list for the telegram relay watchdog
     while True:
         now = datetime.now()
         stamp = now.strftime("%F %H:%M")
@@ -174,7 +361,11 @@ def daemon():
             if cron_due(job.get("cron", ""), now):
                 fired[jid] = stamp
                 run_job(job)
-        time.sleep(20)
+        try:
+            relay_check(relay)
+        except Exception as e:
+            log(f"relay: unexpected error: {e}")   # never kill the cron loop
+        time.sleep(10)
 
 # ---- CLI -----------------------------------------------------------------
 
