@@ -159,14 +159,35 @@ channel/server.mjs         the channel server (MCP + HTTP/WS + interrupt logic)
 channel/app.html           the phone client (hold-to-talk, TTS, barge-in)
 container/entrypoint.sh    per-start config sync + MCP registration
 container/barney-session.sh launches Claude with both channels under tmux
+container/desktop.sh       Xvfb + fluxbox + x11vnc + noVNC + headful Chrome
+container/telegram-relay-patch.py  mirrors inbound Telegram to disk (see below)
+container/barney-cron.py   persistent cron daemon + the relay watchdog
 config/CLAUDE.md           how Barney behaves and talks on a call
 config/settings.json       PostToolUse → progress-ping hook
 config/hooks/progress-ping.py
+config/tmux.conf           mouse scrolling + 50k scrollback in his session
 workspace/                 the only part of the host Barney can see
+docker-compose.override.yml  YOUR project mounts - gitignored, auto-merged
 ```
 
 Infra lives outside `workspace/` on purpose: Barney can't see or edit his own
 cage. Change something, then `./barney rebuild`.
+
+Editing a `container/*.sh` script applies on the next restart — the baked shims
+prefer the mounted source. *Renaming* one needs a rebuild, because the shim names
+are fixed at build time.
+
+## Getting messages through reliably
+
+Inbound Telegram messages can be dropped, and outbound answers can silently never
+leave — both look identical to Barney ignoring you. `container/` carries a relay
+patch and a watchdog that reconcile inbound messages against the session
+transcript and re-inject or nudge as needed.
+
+**[docs/channel-reliability.md](docs/channel-reliability.md)** documents each
+failure mode, the machinery that works around it, and a triage checklist. Worth
+reading before you debug a silent Barney — notably, `claude mcp list` reports a
+channel as connected while it is entirely absent from the running session.
 
 ## Known limits
 
