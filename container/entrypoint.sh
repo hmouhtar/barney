@@ -43,6 +43,10 @@ cp "$CFGDIR/CLAUDE.md"     "$CLAUDE_DIR/CLAUDE.md"     2>/dev/null || true
 cp "$CFGDIR"/hooks/*.py    "$CLAUDE_DIR/hooks/"        2>/dev/null || true
 chmod +x "$CLAUDE_DIR/hooks/"*.py 2>/dev/null || true
 
+# tmux reads this only when the server starts, so it must land before
+# barney-session.sh creates the session below -- not after.
+cp "$CFGDIR/tmux.conf"     "$HOME/.tmux.conf"          2>/dev/null || true
+
 # Register the channel server, pointed at the mounted source so Barney's edits
 # to server.mjs take effect on the next voice session.
 # Re-register every start so the path tracks the mount (the home volume
@@ -98,6 +102,16 @@ if [ -f /workspace/src/container/barney-cron.py ]; then
   chmod +x "$HOME/.local/bin/barney-cron"
   pgrep -f "barney-cron.py daemon" >/dev/null 2>&1 || \
     python3 /workspace/src/container/barney-cron.py daemon >/tmp/barney-cron-start.log 2>&1 &
+fi
+
+# Re-apply the Telegram inbound-mirror patch. MUST run on every boot: the plugin
+# cache is refetched on plugin updates, which silently reverts it, and a reverted
+# patch fails silently -- inbound messages just start disappearing again (the
+# plugin drops any message that arrives mid-turn). Idempotent; see
+# container/telegram-relay-patch.py for the full explanation.
+if [ -f "$SRC/container/telegram-relay-patch.py" ]; then
+  python3 "$SRC/container/telegram-relay-patch.py" || \
+    echo "[barney] WARNING: telegram relay patch failed - inbound messages may be dropped silently"
 fi
 
 exec "$@"

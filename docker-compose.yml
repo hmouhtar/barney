@@ -39,6 +39,10 @@ services:
       # Projects mounted in place: they stay at their host path AND appear here,
       # so edits sync both ways. A symlink can't do this -- its target path
       # doesn't exist inside the container; a bind mount actually crosses over.
+      # Put YOUR mounts in docker-compose.override.yml, not here -- compose
+      # auto-merges that file and it's gitignored, so personal paths never reach
+      # the public repo. Both files are read on `docker compose up -d`; note that
+      # `docker restart` is NOT enough to pick up a new mount, it needs a recreate.
       # - ${HOME}/path/to/your-project:/workspace/your-project   # mount your own project into the sandbox
 
     ports:

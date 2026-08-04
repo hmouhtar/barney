@@ -11,7 +11,7 @@ FROM node:24-bookworm-slim
 # Core dev toolchain available to the agent inside the sandbox.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git gnupg less procps unzip zip \
-      ripgrep jq tmux vim nano \
+      ripgrep jq tmux vim nano openssh-client \
       python3 python3-pip python3-venv \
       build-essential \
   && rm -rf /var/lib/apt/lists/*

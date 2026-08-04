@@ -34,6 +34,17 @@ alive "websockify" || {
 }
 
 alive "chromium.*remote-debugging" || {
+  # The profile lives on the barney-home volume, so it OUTLIVES the container.
+  # Chromium locks it with the hostname+pid that opened it, and a recreate gives
+  # us a new hostname -- so the lock from the dead container looks live and
+  # Chromium refuses to start ("profile appears to be in use ... on another
+  # computer"). The desktop comes up, port 9222 never does, and Chrome MCP is
+  # silently dead. We only reach here when no chromium is running, so any lock
+  # present is by definition stale and safe to drop.
+  rm -f "$HOME/.chrome-profile/SingletonLock" \
+        "$HOME/.chrome-profile/SingletonCookie" \
+        "$HOME/.chrome-profile/SingletonSocket"
+
   # --no-sandbox: Chrome's own sandbox needs privileges the container doesn't
   # grant. The container IS the sandbox here.
   # Closing the last tab takes the DevTools HTTP server down with it, so keep a
