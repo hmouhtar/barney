@@ -18,16 +18,26 @@ described under [Setup](#setup-one-time).
 phone (browser)               host                     docker container
 ┌─────────────────┐  HTTPS/WS ┌────────────┐          ┌──────────────────────┐
 │ app.html        │──────────▶│ cloudflared│─:8790───▶│ barney-channel (MCP) │
-│ Web Speech STT  │◀──────────│   tunnel   │          │   ▲ stdio            │
-│ speechSynthesis │           └────────────┘          │ Claude Code          │
-└─────────────────┘                                   │ --dangerously-skip…  │
+│ mic ──▶ /stt    │◀──────────│   tunnel   │          │   ├─▶ Whisper :8792  │
+│ <audio> ◀─ /tts │           └────────────┘          │   ├─▶ Kokoro  :8791  │
+└─────────────────┘                                   │   ▲ stdio            │
+                                                      │ Claude Code          │
+                                                      │ --dangerously-skip…  │
                                                       │ /workspace           │
                                                       └──────────────────────┘
 ```
 
-Speech-to-text and text-to-speech run **in the phone's browser** (Web Speech
-API); only text crosses the wire. The channel server is spawned by Claude Code
-itself as an MCP stdio subprocess and doubles as the phone-facing HTTP/WS server.
+Speech-to-text and text-to-speech both run **in the container**, not the browser,
+so audio crosses the wire in both directions. The phone captures raw audio with
+`getUserMedia` + `MediaRecorder` and POSTs it to `/stt`; spoken replies come back
+from `/tts` and play through a single reused `<audio>` element, chunked by
+sentence so Barney starts talking before the whole reply is synthesized. Whisper
+and Kokoro are loopback-only — the channel server is the single token-gated front
+door to both. The browser's own `speechSynthesis` survives only as a fallback,
+used when no audio was heard at all.
+
+The channel server is spawned by Claude Code itself as an MCP stdio subprocess and
+doubles as the phone-facing HTTP/WS server.
 
 ## Why a custom channel server
 
@@ -193,10 +203,12 @@ channel as connected while it is entirely absent from the running session.
 
 - Channels are a research preview; the dev flag shows a consent prompt on each
   launch (`./barney voice` answers it automatically).
-- Web Speech STT quality is phone-browser dependent. The upgrade path is local
-  Whisper/Kokoro on the host with the phone streaming audio - the harness
-  doesn't change.
+- STT and TTS run on container CPU (Whisper `:8792`, Kokoro `:8791`), so voice
+  quality no longer depends on the phone's browser - but time-to-first-word does
+  depend on how much CPU the container has. If Kokoro is down the phone degrades
+  to its own browser voice rather than going silent.
+- Browser `webkitSpeechRecognition` was removed on purpose: on iOS it fought the
+  `<audio>` element for the audio session. `getUserMedia` + `MediaRecorder`
+  coexists with playback, which is what makes half-duplex barge-in work.
 - `reply` times out after 10 minutes of silence; Barney ends the call rather
   than blocking forever.
-</content>
-</invoke>
