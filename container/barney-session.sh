@@ -71,7 +71,8 @@ fi
 # if a prior /workspace session exists, else --continue would error on a fresh
 # box and the session wouldn't start. The main session is an orchestrator (see
 # CLAUDE.md), so its context stays lean and resuming is cheap; it self-compacts
-# when long. Durable memory lives in /workspace/MEMORY.md regardless.
+# when long. Durable memory lives in Claude Code's auto memory regardless, which
+# loads itself at session start and so survives both compaction and a restart.
 RESUME=""
 ls "$HOME"/.claude/projects/-workspace/*.jsonl >/dev/null 2>&1 && RESUME="--continue"
 

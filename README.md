@@ -208,6 +208,15 @@ Barney. On any other host, provide auth directly instead: set
 `CLAUDE_CODE_OAUTH_TOKEN` (or an `ANTHROPIC_API_KEY`) in `.env`, or run
 `./barney login` in a terminal.
 
+The same helper also catches two silent failure modes on its schedule. First, a
+running session can hold a token that was revoked after it started: the
+credential file on disk still looks healthy, but every turn fails. It detects
+this from the session's own transcript and heals it with a restart. Second, a
+wedged usage-limit dialog can block the whole session on a keypress; it clears
+this by confirming the safe, preselected option, never a digit, since a
+mis-aimed digit could buy a plan upgrade. Any other dialog is left alone and
+logged for you, not answered blind.
+
 ## Using it
 
 ```bash
@@ -306,8 +315,11 @@ container/whisper-stt.py   local STT service (:8792, loopback only)
 container/telegram-relay-patch.py  mirrors inbound Telegram to disk
 container/barney-cron.py   persistent cron daemon + relay watchdog
 config/CLAUDE.md           how Barney behaves and talks on a call
-config/settings.json       PostToolUse → progress-ping hook
-config/hooks/progress-ping.py
+config/settings.json       hook wiring: PreToolUse, PostToolUse, Stop
+config/hooks/foreground-guard.py  PreToolUse - blocks slow Bash in the main
+                            session unless backgrounded; subagents are exempt
+config/hooks/progress-ping.py     PostToolUse - pings the phone's status bar
+config/hooks/status-idle.py       Stop - flips the phone's status back to idle
 config/tmux.conf           mouse scrolling + 50k scrollback in his session
 host/barney-auth-sync.sh   optional macOS Keychain → container auth mirror
 workspace/                 his scratch space
