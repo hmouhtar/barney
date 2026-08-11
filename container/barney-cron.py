@@ -206,7 +206,13 @@ def _delivered(text, tail):
     if not probe:
         return True                       # nothing to match on; don't re-inject
     # The transcript stores content JSON-encoded, so compare encoded forms.
-    return json.dumps(probe)[1:-1] in tail
+    # ensure_ascii=False so non-ASCII (curly apostrophes from a phone keyboard,
+    # emoji, accents) stay raw UTF-8 -- the Node harness writes the transcript
+    # with JS JSON.stringify, which does NOT \uXXXX-escape non-ASCII. Python's
+    # default ensure_ascii=True would escape them and never match, so every
+    # message with a curly apostrophe in its first 40 chars was falsely judged
+    # "never arrived" and re-injected (duplicate-message bug, fixed 2026-08-09).
+    return json.dumps(probe, ensure_ascii=False)[1:-1] in tail
 
 def _session_idle():
     try:
@@ -244,7 +250,7 @@ def _answered(text, tail):
     probe = (text or "").strip()[:40]
     if not probe:
         return None
-    key = json.dumps(probe)[1:-1]
+    key = json.dumps(probe, ensure_ascii=False)[1:-1]   # raw UTF-8, see _delivered
     idx = tail.rfind(key)
     if idx == -1:
         return None
