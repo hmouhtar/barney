@@ -58,8 +58,8 @@ if [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != 
 fi
 
 # 3. Health-check the container's creds BEFORE we overwrite. A dead session leaves
-#    accessToken "" / expiresAt 0 (or an expired token) - a truthful, replay-proof
-#    signal, unlike scraping the --continue-polluted TUI. Read it before step 4.
+#    accessToken "" / expiresAt 0 (or an expired token) - a truthful signal.
+#    Necessary but NOT sufficient on its own; see 3b. Read it before step 4.
 BROKEN=$("$DOCKER" exec "$CONTAINER" cat "$CREDS" 2>/dev/null | python3 -c '
 import json,sys,time
 try:
@@ -68,6 +68,64 @@ try:
 except Exception:
     print("broken")
 ' 2>/dev/null || echo unknown)
+
+# 3b. In-memory auth failure. Step 3 reads the creds FILE, which we ourselves keep
+#     fresh every cycle, so it can report "ok" while the running claude is dead:
+#     the process reads its token once at startup and can never re-read it, so a
+#     token revoked mid-session (a host /login, or a routine rotation) leaves it
+#     failing EVERY turn with "Please run /login / API Error: 403 Request not
+#     allowed" while the file on disk looks perfect. Barney stays alive, keeps
+#     consuming Telegram messages, and can answer none of them. File state cannot
+#     see this.
+#
+#     Do NOT grep the pane for this. `tmux clear-history` only wipes scrollback;
+#     a --continue resume RE-RENDERS the old conversation into the pane, so the
+#     previous generation's 403 lines reappear on a perfectly healthy session and
+#     a pane grep restarts it forever. Verified the hard way on 2026-08-11.
+#
+#     Use the transcript instead, and compare timestamps against the process's
+#     own start time: replayed entries keep their ORIGINAL timestamps, so only a
+#     403 written by the CURRENT generation can be newer than its start. Match
+#     Claude Code's auth banner, not a bare "403", which Barney legitimately
+#     prints while debugging someone else's API.
+AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -o etimes= -p $(pgrep -f "claude --continue" | head -1) 2>/dev/null | tr -d " "' 2>/dev/null)
+TRANSCRIPT=$("$DOCKER" exec "$CONTAINER" bash -lc 'ls -t /home/node/.claude/projects/-workspace/*.jsonl 2>/dev/null | head -1' 2>/dev/null)
+AUTHFAIL=0
+if [ -n "$AGE" ] && [ -n "$TRANSCRIPT" ]; then
+  AUTHFAIL=$("$DOCKER" exec "$CONTAINER" tail -c 2000000 "$TRANSCRIPT" 2>/dev/null | AGE="$AGE" python3 -c '
+import json,sys,os,time,datetime
+start = time.time() - int(os.environ["AGE"])
+hit = 0
+for ln in sys.stdin:
+    if "Please run /login" not in ln: continue      # cheap filter before parsing
+    try: o = json.loads(ln)
+    except Exception: continue                      # tail can clip the first line
+    try:
+        t = datetime.datetime.strptime(o.get("timestamp","")[:19], "%Y-%m-%dT%H:%M:%S") \
+                .replace(tzinfo=datetime.timezone.utc).timestamp()
+    except Exception: continue
+    if t > start: hit = 1                           # newer than this process = real
+print(hit)
+' 2>/dev/null || echo 0)
+fi
+
+# 3c. Wedged interactive dialog. A usage-limit prompt blocks the entire TUI on a
+#     keypress: same silent failure shape as 3b, but no restart is needed and a
+#     restart would not clear it anyway. Option 1 is the safe, non-purchasing
+#     choice ("Stop and wait for limit to reset") and is preselected, so confirm
+#     with a BARE ENTER. Never send a digit: a mis-aimed "2" or "3" buys a plan
+#     upgrade. Anything else modal is left alone and reported, not guessed at.
+#
+#     The pane IS the right source here, unlike 3b: a dialog is live UI state, not
+#     conversation content, so a --continue replay cannot reproduce one. Read only
+#     the visible pane, no scrollback, so a dismissed dialog cannot linger.
+PANE=$("$DOCKER" exec "$CONTAINER" tmux capture-pane -p -t voice 2>/dev/null || true)
+if grep -q "Stop and wait for limit to reset" <<<"$PANE"; then
+  "$DOCKER" exec "$CONTAINER" tmux send-keys -t voice Enter >/dev/null 2>&1
+  log "usage-limit dialog wedged the session -> dismissed with option 1 (stop and wait)"
+elif grep -q "Enter to confirm" <<<"$PANE"; then
+  log "warn: session is blocked on an unrecognised dialog -> needs a human; not answering it blind"
+fi
 
 # 4. Inject the Keychain token - but ONLY when it's fresh. Pushing a stale token
 #    achieves nothing and risks writing an expired file; when stale we leave the
@@ -86,6 +144,9 @@ fi
 
 # 5. Watchdog. A long-running claude reads its token once at startup and can't
 #    refresh headlessly, so it must be restarted to pick up a fresh one.
+#    "Broken" means EITHER signal fired: the creds file is dead (3), or the file
+#    looks fine but the process is 403ing on every turn (3b). The second is the
+#    one that used to go undetected for hours.
 #    - If the session is broken but the Keychain is FRESH, a restart WILL heal it
 #      -> restart (short thrash floor only). This is what auto-heals Barney within
 #      one cycle after you reopen Claude on your Mac.
@@ -112,13 +173,15 @@ else
   LAST=$(cat "$STAMP" 2>/dev/null || echo 0)
   RECENT=$([ "$(( $(now_epoch) - LAST ))" -lt "$MIN_RESTART_GAP" ] && echo 1 || echo 0)
   AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -o etimes= -p $(pgrep -f "claude --continue" | head -1) 2>/dev/null | tr -d " "' 2>/dev/null)
-  if [ "$BROKEN" = broken ]; then
+  if [ "$BROKEN" = broken ] || [ "$AUTHFAIL" = 1 ]; then
+    # Name the signal that fired, so the log tells you WHICH failure you had.
+    if [ "$AUTHFAIL" = 1 ]; then WHY="403 in transcript, creds file looked ok"; else WHY="creds file"; fi
     if [ "$KCSTATE" != fresh ]; then
-      log "auth broken AND Keychain token expired too -> OPEN CLAUDE ON YOUR MAC to refresh; Barney auto-heals within ~20 min"
+      log "auth broken ($WHY) AND Keychain token expired too -> OPEN CLAUDE ON YOUR MAC to refresh; Barney auto-heals within ~20 min"
     elif [ "$RECENT" = 1 ]; then
-      log "auth broken, restarted <10min ago -> waiting one cycle"
+      log "auth broken ($WHY), restarted <10min ago -> waiting one cycle"
     else
-      log "auth broken, fresh Keychain token available -> restarting to heal (+recover missed msgs)"; restart --healed
+      log "auth broken ($WHY), fresh Keychain token available -> restarting to heal (+recover missed msgs)"; restart --healed
     fi
   elif [ "$BROKEN" = ok ] && [ "$KCSTATE" = fresh ] && [ -n "$AGE" ] && [ "$AGE" -gt "$MAX_SESSION_AGE" ] && [ "$RECENT" = 0 ]; then
     log "session age ${AGE}s > ${MAX_SESSION_AGE}s -> proactive restart before token expiry"; restart
