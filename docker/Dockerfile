@@ -99,6 +99,29 @@ RUN chmod 0755 /usr/local/sbin/barney-dockerd \
   && echo 'node ALL=(root) NOPASSWD: /usr/local/sbin/barney-dockerd' > /etc/sudoers.d/barney-dockerd \
   && chmod 0440 /etc/sudoers.d/barney-dockerd
 
+# docker buildx, as a CLI plugin on the inner daemon. Debian's docker.io ships no
+# buildx, and DDEV v1.25.1+ refuses to build project images without 0.17.0 or
+# later, so `ddev start` fails at the first build without this.
+RUN ARCH="$(dpkg --print-architecture)" \
+  && mkdir -p /usr/local/lib/docker/cli-plugins \
+  && curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx \
+     "https://github.com/docker/buildx/releases/download/v0.35.0/buildx-v0.35.0.linux-${ARCH}" \
+  && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-buildx
+
+# DDEV, for running the user's WordPress/Drupal/PHP stacks inside the sandbox.
+# Its own tarball carries mkcert, which DDEV uses to issue local TLS certs.
+# DDEV warns that Docker 20.10 (what bookworm's docker.io provides) is below its
+# supported 25.0, but it was verified working here regardless: a project starts,
+# builds its images, and the router comes up. Treat the warning as advisory.
+RUN ARCH="$(dpkg --print-architecture)" \
+  && DDEV_VERSION=1.25.3 \
+  && curl -fsSL -o /tmp/ddev.tar.gz \
+     "https://github.com/ddev/ddev/releases/download/v${DDEV_VERSION}/ddev_linux-${ARCH}.v${DDEV_VERSION}.tar.gz" \
+  && mkdir -p /tmp/ddev \
+  && tar -xzf /tmp/ddev.tar.gz -C /tmp/ddev \
+  && install -m 0755 /tmp/ddev/ddev /tmp/ddev/ddev-hostname /tmp/ddev/mkcert /usr/local/bin/ \
+  && rm -rf /tmp/ddev /tmp/ddev.tar.gz
+
 # gVisor (runsc): the sandbox runtime for the PixelHawk "AI workflows" browser
 # AGENTS, which drive untrusted web content and so must run kernel-isolated. It
 # is registered as a Docker runtime on Barney's INNER daemon, so a run can be
