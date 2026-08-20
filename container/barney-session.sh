@@ -45,6 +45,18 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
   fi
 fi
 
+# Reap orphaned Telegram MCP servers before starting. Claude spawns the plugin's
+# poller (`bun server.ts`) as a child, but a session that dies without a clean
+# teardown leaves it reparented to init, where it spins at ~95% CPU forever. They
+# accumulate one per failed start: three of them were burning over 200% CPU and
+# most of the free memory on 2026-08-20, which made each subsequent start likelier
+# to fail than the last. PPID 1 is the whole test: a poller belonging to a live
+# session has that session as its parent, so it is never matched here.
+for _pid in $(pgrep -f "bun .*server\.ts" 2>/dev/null); do
+  [ "$(ps -o ppid= -p "$_pid" 2>/dev/null | tr -d ' ')" = "1" ] || continue
+  kill -9 "$_pid" 2>/dev/null && echo "[barney] reaped orphaned telegram MCP server (pid $_pid)"
+done
+
 # Two channels, two doors onto the same session:
 #   server:barney -- the phone. A live voice call: speech in, Kokoro out.
 #   telegram      -- Anthropic's official channel plugin. Reaches you anywhere,
@@ -83,8 +95,17 @@ tmux new-session -d -s "$SESSION" -x 200 -y 50 -c /workspace \
 
 # Answer the one-time consent prompts (bypass permissions; development channels)
 # so the session reaches its idle prompt with no human at the keyboard. This is
-# what makes unattended auto-start work. Give up after ~45s regardless.
-for _ in $(seq 1 9); do
+# what makes unattended auto-start work.
+#
+# Poll until the session reaches its ready prompt, not for a fixed stretch. The
+# old 45s deadline assumed Claude renders its first prompt quickly, which stops
+# being true as the resumed transcript grows: at 396MB the pane was still blank
+# at 12s, and the consent prompt appeared only after the loop had already given
+# up. Nothing then answered it, so the session sat on an unanswered prompt and
+# never became usable (2026-08-20). The loop breaks as soon as the ready prompt
+# appears, so a fast start still costs nothing; the ceiling is only a backstop
+# for a session too large or too wedged to ever come up.
+for _ in $(seq 1 60); do
   sleep 5
   pane=$(tmux capture-pane -p -t "$SESSION" 2>/dev/null || true)
   if grep -q "Yes, I accept" <<<"$pane"; then
