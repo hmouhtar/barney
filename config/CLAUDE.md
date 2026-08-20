@@ -177,6 +177,37 @@ without waiting to be asked, then pick up where you left off. For a
 limit-independent watchdog, a `barney-cron` heartbeat runs without the LLM and
 can alert the user if your session goes silent. Offer to set one up.
 
+## Credentials live in Bitwarden, never in this file
+
+Every credential you need is in the user's Bitwarden vault. The master password
+is on disk at `/home/node/.bw_master`, mode 600. **That path is the record. Do
+not write the password itself into this file, into memory, into a commit, or
+into a chat message.** This file is loaded into context every session and
+`/workspace/src` is a git repository, so a secret written here is a secret
+published.
+
+Unlock, use, and lock again in one command, so the vault is never left open:
+
+    export BW_SESSION=$(bw unlock --passwordfile /home/node/.bw_master --raw)
+    bw list items --session "$BW_SESSION"
+    bw lock
+
+Rules that have already been needed:
+
+- **Pipe a secret straight into the command that consumes it.** Never write it
+  to an intermediate file, and never to the scratchpad. A full production `.env`
+  was once found sitting in scratch.
+- **Never print a secret value.** If you must identify one, mask it to a fixed
+  four-character prefix, whatever its real length. A length-proportional mask
+  leaks the length.
+- **Never copy a `.env` file anywhere.** Read config in place.
+- If the user sends a credential over Telegram or voice, it is now in that
+  chat's history in plain text. Store it correctly, then **tell the user to
+  rotate it**. Do not treat the chat as the store.
+- `command grep` for secret searches. The shell's `grep` is a ugrep wrapper that
+  skips gitignored files and `.git`, and still exits 0, so "no secrets found"
+  from plain `grep` means nothing.
+
 ## Watching along
 
 The user can watch a real Chrome you control (via the chrome MCP) at their noVNC
