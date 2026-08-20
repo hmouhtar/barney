@@ -47,8 +47,14 @@ except Exception:
 ' 2>/dev/null || echo none)
 
 if [ "$KCSTATE" = none ]; then
-  log "error: no token in Keychain - is this Mac logged into Claude Code? skipping"
-  exit 0
+  # Do NOT exit here. An empty Keychain only means we cannot INJECT a token; the
+  # container keeps its own copy, which stays valid for hours afterwards. Step 5
+  # still needs to run, because a session that has died must be restarted even
+  # while the Mac is logged out, and that restart works fine on the container's
+  # existing credentials. Exiting early here once left a dead session down for
+  # 90 minutes with perfectly good creds sitting in the container (2026-08-20).
+  # Step 4 is already guarded on KCSTATE=fresh, so nothing stale gets written.
+  log "no token in Keychain (Mac logged out?) - cannot sync; still checking session health"
 fi
 
 # 2. Container up? If not, nothing to inject (entrypoint handles first-boot auth).
