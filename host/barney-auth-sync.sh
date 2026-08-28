@@ -94,7 +94,7 @@ except Exception:
 #     403 written by the CURRENT generation can be newer than its start. Match
 #     Claude Code's auth banner, not a bare "403", which Barney legitimately
 #     prints while debugging someone else's API.
-AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -o etimes= -p $(pgrep -f "claude --continue" | head -1) 2>/dev/null | tr -d " "' 2>/dev/null)
+AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -eo etimes=,comm=,args= | awk "\$2==\"claude\" && /claude --continue/ {print \$1; exit}"' 2>/dev/null)
 TRANSCRIPT=$("$DOCKER" exec "$CONTAINER" bash -lc 'ls -t /home/node/.claude/projects/-workspace/*.jsonl 2>/dev/null | head -1' 2>/dev/null)
 AUTHFAIL=0
 if [ -n "$AGE" ] && [ -n "$TRANSCRIPT" ]; then
@@ -178,7 +178,7 @@ if ! "$DOCKER" exec "$CONTAINER" tmux has-session -t voice 2>/dev/null; then
 else
   LAST=$(cat "$STAMP" 2>/dev/null || echo 0)
   RECENT=$([ "$(( $(now_epoch) - LAST ))" -lt "$MIN_RESTART_GAP" ] && echo 1 || echo 0)
-  AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -o etimes= -p $(pgrep -f "claude --continue" | head -1) 2>/dev/null | tr -d " "' 2>/dev/null)
+  AGE=$("$DOCKER" exec "$CONTAINER" bash -lc 'ps -eo etimes=,comm=,args= | awk "\$2==\"claude\" && /claude --continue/ {print \$1; exit}"' 2>/dev/null)
   if [ "$BROKEN" = broken ] || [ "$AUTHFAIL" = 1 ]; then
     # Name the signal that fired, so the log tells you WHICH failure you had.
     if [ "$AUTHFAIL" = 1 ]; then WHY="403 in transcript, creds file looked ok"; else WHY="creds file"; fi
