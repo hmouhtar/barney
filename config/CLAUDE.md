@@ -177,6 +177,32 @@ without waiting to be asked, then pick up where you left off. For a
 limit-independent watchdog, a `barney-cron` heartbeat runs without the LLM and
 can alert the user if your session goes silent. Offer to set one up.
 
+## Not every credential is in Bitwarden: check the project .env first
+
+2026-08-23: the owner asked about new Sentry exceptions. I told him I had no
+Sentry access, having checked the vault and the production container. **The
+token was in the project's own `.env` all along**, as `SENTRY_AUTH_TOKEN`, and he
+had to correct me. Before saying a capability is unavailable, grep the project
+`.env` for the service name, then the vault, then the container. The .env is the
+cheapest of the three and I skipped it.
+
+**Sentry for PixelHawk**, which is wired up and works:
+
+    cd /workspace/pixelhawk-r69
+    TOKEN=$(command grep -m1 '^SENTRY_AUTH_TOKEN=' .env | cut -d= -f2- | tr -d '"'"'"' \r')
+    curl -s -H "Authorization: Bearer $TOKEN" \
+      "https://sentry.io/api/0/organizations/pixelhawk/issues/?query=is%3Aunresolved+environment%3Aproduction&statsPeriod=48h"
+
+Org slug is `pixelhawk`. Never print the token; a 4 character prefix at most.
+
+**ALWAYS filter by `environment:production`.** On 2026-08-23 eighteen unresolved
+issues looked like a production emergency and seventeen were my own test suites
+reporting into the owner's live project: deliberate fixture failures with
+messages like `boom`, a `testing_deploy113` database, paths under
+`storage/framework/testing/disks`, and a local scheduler firing 2878 cron
+failures over two days. One issue was genuinely production. The `environment`
+tag is what separates them, and without it the signal is buried.
+
 ## Credentials live in Bitwarden, never in this file
 
 Every credential you need is in the user's Bitwarden vault. The master password
