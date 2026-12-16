@@ -1,19 +1,20 @@
-# Hermes / AGY adapter safeguards
+# Hermes Antigravity adapter
 
-Barney patches `hermes-antigravity-provider`, pinned in `docker/Dockerfile`.
-This document covers the provider patch; separate Hermes core patches are
-documented beside the features they change.
+The Dockerfile specifies the version of `hermes-antigravity-provider`.
+Barney applies patches to this version during the image build. This guide
+describes how the adapter processes requests to Antigravity (AGY).
 
 ## Headless permissions
 
-The Hermes bridge invokes AGY headlessly with `--dangerously-skip-permissions`
-and without AGY's additional `--sandbox`. AGY cannot prompt for MCP approval in
-headless mode; without this flag it can return `SUCCESS` with no answer after a
-soft-denied tool call. Barney's Docker container remains the execution boundary.
-This setting applies only to Hermes's AGY bridge, not to interactive AGY. The
-passthrough agent still declares no tools and no inherited MCP
-servers; Hermes owns tool calls. This approval bypass does not grant AGY access
-outside the container or its mounted paths.
+The Hermes bridge starts AGY in headless mode with
+`--dangerously-skip-permissions`. It omits the AGY `--sandbox` option.
+These settings apply only to AGY processes that the Hermes bridge starts.
+
+In headless mode, AGY cannot request interactive approval for an MCP call.
+Without the permission flag, AGY can reject the call and return `SUCCESS`
+with no answer. Hermes manages tool calls. The passthrough agent declares
+no tools and inherits no MCP servers. The container configuration and its
+mounts determine which files the process can access.
 
 ## Token accounting
 
@@ -68,7 +69,7 @@ whitespace and sorts keys before replay; these changes must not discard a valid
 continuation. Malformed argument text remains exact, and changed argument values
 still force a fresh conversation.
 
-## Bounded prompt delivery
+## Prompt size limits
 
 Every prompt goes directly to AGY through its native `--input-format stream-json`
 stdin protocol as one `event: user` message. Prompt text is absent from argv.
@@ -109,7 +110,7 @@ an intended tool call into a visible text reply. The decoder preserves argument
 strings and extracts each call once; it does not salvage nested objects from a
 malformed outer envelope.
 
-## Tool boundary
+## Tool access
 
 The AGY passthrough agent is only an inference transport. Its agent definition
 sets `excludeDefaultComponents: true`, `inheritMcp: false`, an empty MCP server

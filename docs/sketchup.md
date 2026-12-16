@@ -1,7 +1,7 @@
 # SketchUp bridge
 
-Barney controls SketchUp 2026 on the Mac through the full SketchUp Ruby API.
-The bridge has two parts:
+The SketchUp bridge connects the Docker container to the SketchUp 2026
+Ruby API on macOS.
 
 | Part | Runs on | File |
 | --- | --- | --- |
@@ -12,14 +12,14 @@ The plugin listens on `127.0.0.1:9878` on the Mac. Docker Desktop forwards
 `host.docker.internal:9878` from the container to that port. The port is not
 open to the network.
 
-## One bridge for all topics
+## Access to the active model
 
-There is one MCP server and one SketchUp process. All topics use the same
-bridge, and the bridge acts on the model that is open in SketchUp. Two topics
-must not work in SketchUp at the same time. Each topic checks the open model
-with `sketchup_status` before it makes changes.
+All topics use the same MCP server and SketchUp process. The bridge sends
+each request to the active model. Before you change a model, use
+`sketchup_status` to verify its path. Complete the operation in the current
+topic before you start work in another topic.
 
-Topics learn the rules from these files:
+The following files define the operating instructions.
 
 | File | Content |
 | --- | --- |

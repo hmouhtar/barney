@@ -1,14 +1,11 @@
 # Mac bridge
 
-Barney sends tasks to a dedicated, interactive Claude Code session on the Mac.
-That session plans the work, uses its native tools, and sends results back.
-The bridge only transports tasks, status, permission replies, and results.
-It has no custom click driver, planning loop, or model classifier.
+The Mac bridge sends tasks from a Telegram topic to a dedicated Claude Code
+session on macOS. The session uses native Mac tools to perform each task.
+The bridge returns status updates, permission requests and results to the
+original topic.
 
-The path is Telegram topic → Barney → Mac channel → native Claude Code → result.
-The existing SketchUp bridge is unchanged.
-
-## Install and start
+## Installation and startup
 
 Run these commands from this repository on the Mac:
 
@@ -141,7 +138,7 @@ The project prompt and auto mode are distinct controls. The prompt guides the
 session. Native permission handling governs tool approval. Neither the prompt
 nor this transport is an OS sandbox. Existing native permissions still apply.
 
-## Stop and recovery
+## Shutdown and recovery
 
 `mac_stop` pauses new bridge work and sends a cooperative stop request to the
 host session. It does not guarantee that a tool already running will stop.
@@ -258,7 +255,7 @@ user. If the status stays `login_expired`,
 run `./mac/host.sh` on the Mac and enter `/login`. A restart can interrupt that
 login if it takes longer than the current wait.
 
-### Limits of this design
+### Operating limits
 
 - The supervisor never answers a prompt, except the two prompts described in
   "Install and start". Approval belongs to the user.

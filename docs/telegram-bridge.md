@@ -1,11 +1,14 @@
 # Telegram bridge
 
-Barney's Telegram bot is served by the bridge in `bridge/`. Each topic in the
-configured forum group maps to one folder under `/workspace/projects`. A
-message runs in that folder through the Claude Agent SDK or the Codex CLI.
-The bridge posts the final answer back to the topic. See [agent selection](#codex-messages).
+The bridge maps each Telegram topic to a directory under
+`/workspace/projects`. It sends each request to the Claude Agent SDK or
+the Codex CLI. The selected agent runs in the project directory.
+The bridge returns the result to the original topic.
+See [agent selection](#codex-messages).
 
-A Claude topic session behaves like `claude` started in its folder:
+## Claude Code session configuration
+
+A Claude Code session uses the following resources.
 
 - Claude Code's own system prompt. The bridge appends only a short Telegram
   note (`telegram_note` in `bridge/barney_bridge/runner.py`).
@@ -23,7 +26,7 @@ A Claude topic session behaves like `claude` started in its folder:
   session survives closing Terminal. Report `stalled` or `needs_local_input`
   diagnostics instead of silently waiting or submitting duplicate work.
 
-## How it runs
+## Service configuration
 
 - The image installs the bridge's locked Python dependencies in
   `/opt/barney-bridge/.venv`. The code runs from `/workspace/src/bridge`.
@@ -43,10 +46,10 @@ A Claude topic session behaves like `claude` started in its folder:
    (`/setprivacy`, then `Disable`) so that it receives all topic messages.
 2. Create a Telegram group, turn on Topics, and add the bot as an admin with
    the "Manage topics" right.
-3. Create `/home/node/.barney-bridge/config.env` in the container with mode
-   600:
+3. Create `/home/node/.barney-bridge/config.env` in the container.
+   Set the file permissions to `600`. Replace each placeholder with its value.
 
-   ```sh
+   ```text
    TELEGRAM_BOT_TOKEN=<token from BotFather>
    CHAT_ID=<group ID, starts with -100>
    ALLOWED_USERS=<your numeric Telegram ID>
@@ -121,24 +124,24 @@ counts as a file, because Telegram can turn an image into a sticker.
 
 ## Scheduled turns
 
-A topic can schedule a turn for later, for example to check results in two
-days. The bridge has its own scheduler for this. It is not Hermes cron and not
-Claude Code's `CronCreate`.
+The bridge scheduler stores tasks on disk. A task can run after the
+Claude Code session that created it has ended.
 
-### Use
+### Schedule a task
 
-Ask Claude in a topic, for example "check the results on Thursday morning".
-Claude calls `schedule_turn` with:
+In the project topic, ask Claude Code to perform a task at a specified
+time. Include the date, time and time zone. Claude Code calls
+`schedule_turn` with two parameters.
 
-- `at`: an ISO 8601 time with a UTC offset, for example
-  `2026-10-22T09:00:00-04:00`. A time without an offset is refused.
-- `prompt`: what to do then. Claude writes it so that it makes sense on its
-  own days later.
+| Parameter | Value |
+| --- | --- |
+| `at` | An ISO 8601 timestamp with a UTC offset, for example `2026-10-22T09:00:00-04:00`. The bridge rejects a timestamp without an offset. |
+| `prompt` | The task instructions and the information necessary to execute them later. |
 
-To see or remove jobs, ask the topic. Claude uses `list_scheduled` and
-`cancel_scheduled`. These tools show only the jobs of that topic.
+To inspect or cancel a task, ask Claude Code in the same topic.
+The `list_scheduled` and `cancel_scheduled` tools apply only to that topic.
 
-### How a job runs
+### Task execution
 
 1. `schedule_turn` saves the job in
    `/home/node/.barney-bridge/schedule.json`.
@@ -150,13 +153,10 @@ To see or remove jobs, ask the topic. Claude uses `list_scheduled` and
 4. The topic runs a normal turn with the agent selected at dispatch time.
    The agent resumes its own history. The answer goes to the topic.
 
-The bridge process is the only thing that runs jobs. Nothing runs them while
-the bridge is stopped:
-
-- A job that comes due while the bridge is down runs at the next start.
-- A job is removed before it runs, so a crash cannot run it twice. A crash
-  during the turn loses that turn.
-- A job for a folder that has no topic is dropped and logged.
+The scheduler runs only while the bridge is active. At startup, the bridge
+processes overdue tasks. It removes each task before execution to prevent
+duplicate execution. If the bridge stops after removal, the task can be lost.
+If a directory has no topic, the bridge discards the task and logs the error.
 
 ### Limits
 
@@ -168,7 +168,7 @@ the bridge is stopped:
   the session, and the session ends with the turn. The Telegram note in the
   system prompt tells Claude to use `schedule_turn`.
 
-### Check from a shell
+### Schedule inspection
 
 ```sh
 docker exec barney cat /home/node/.barney-bridge/schedule.json
@@ -178,7 +178,7 @@ docker exec barney grep -i "scheduled job" /home/node/.barney-bridge/bridge.log
 The code is `bridge/barney_bridge/schedule.py` (the job file) and
 `_schedule_tools` in `bridge/barney_bridge/runner.py` (the tools).
 
-### Housekeeping
+### Browser maintenance
 
 The bridge also runs the Chrome tab cleanup every 12 hours. This is a fixed
 task, not a scheduled turn. See
@@ -186,27 +186,28 @@ task, not a scheduled turn. See
 
 ## Delivery
 
-The bridge copies how Hermes's Telegram adapter handles delivery. The code is
-`bridge/barney_bridge/telegram_io.py`.
+The [delivery module](../bridge/barney_bridge/telegram_io.py) controls
+outgoing requests for all topics in the group.
 
-- **One allowance for the group.** Telegram allows about 20 messages a
-  minute in a group, and edits, deletes, and reactions count. All topics
-  share this allowance. Every call goes through one limiter: at least 1 second
-  apart, and at most 18 in 60 seconds.
-- **Progress gives way.** Progress edits are skipped when the group is busy,
-  flooded, or past 10 calls in 60 seconds, or when a reply is waiting. Each
-  topic edits its progress at most every 5 seconds, and less often when
-  several topics work. Progress messages are silent.
-- **Flood cooldown.** After a flood error, nothing is sent to the group for
-  the time that Telegram asks (1 to 300 seconds). A send waits through a
-  cooldown of up to 60 seconds.
-- **Outbox.** A final reply is saved in `outbox.json` before it is sent. Each
-  part is removed when Telegram accepts it. A reply that cannot be sent now,
-  for example during a long cooldown, is sent again later and also after a
-  restart. It starts with "♻️ Recovered reply" and continues from the first
-  part that did not arrive. A reply is tried 3 times.
-- **No duplicates.** A request that timed out may have arrived, so it is not
-  sent again. Telegram updates that arrive again after a restart are skipped.
+- **Rate limit.** The bridge permits 18 API calls in 60 seconds. It waits
+  at least one second between calls. Edits, deletions and reactions count
+  toward the limit.
+- **Progress updates.** The bridge skips progress updates after 10 calls
+  in 60 seconds, during a rate limit delay or while a reply waits.
+  Each topic updates its status at most once every 5 seconds.
+  Progress updates do not trigger notifications.
+- **Rate limit delay.** The bridge suspends group traffic for 1 to 300
+  seconds after a rate limit error. A send operation waits up to 60 seconds.
+  For longer delays, the bridge defers delivery.
+- **Outbox.** The bridge saves each final reply in `outbox.json` before
+  transmission. It removes each part after Telegram acknowledges receipt.
+  After a delay or restart, delivery resumes at the first remaining part.
+  The bridge adds "♻️ Recovered reply" to the recovered message.
+  It makes up to three delivery attempts.
+- **Duplicate prevention.** The bridge skips previously processed Telegram
+  updates. If a timeout leaves the delivery status unknown, the bridge
+  stops automatic retries. A crash before the bridge saves an
+  acknowledgement can cause a duplicate.
 - **Final replies.** If the SDK result has no text, the bridge uses the last
   explicit final assistant answer. It does not use tool progress or subagent
   text. Results from injected background notifications do not end the user's
@@ -239,13 +240,11 @@ The bridge copies how Hermes's Telegram adapter handles delivery. The code is
 - **Files.** Files over 20 MB, the bot download limit, are not downloaded.
   Claude is told that the file was too large.
 
-## Busy topics
+## Message queues and interruptions
 
-The bridge copies the busy feedback of Hermes's gateway (`gateway/run_busy.py`).
-
-- **Typing.** The topic shows "typing…" for the whole turn. The bridge
-  refreshes it every 4 seconds, as Hermes does every 2 seconds. During a flood
-  cooldown it is not sent.
+- **Activity indicator.** The bridge refreshes the Telegram typing
+  indicator every four seconds during a request. It suspends updates
+  during a rate limit delay.
 - **Status message.** A silent "⏳ Working" message shows the time, the last
   note, and the last steps. After Claude sends a file, the status message is
   posted again below the file. The old one is deleted. The status message
@@ -264,7 +263,7 @@ The bridge copies the busy feedback of Hermes's gateway (`gateway/run_busy.py`).
 
 ## Sessions
 
-Each topic's conversations live in its project, in `<project>/.claude-sessions/`.
+The bridge stores Claude Code history in `<project>/.claude-sessions/`.
 Claude Code stores history in `~/.claude/projects/<path-slug>/`. The slug is the
 folder path with every non-alphanumeric character replaced by `-`. The same
 project has a different path in the container and on the Mac, so each side
@@ -293,32 +292,33 @@ the stored ID.
 
 ## Codex messages
 
-A message that starts with `codex:` runs in the Codex CLI for one turn.
-A message that starts with `claude:` requests Claude Code for one turn. The code is
-`bridge/barney_bridge/codex.py`.
+Use `/codex` to select Codex as the default agent for the topic.
+Use `/claude` to select Claude Code. A `codex:` or `claude:` prefix
+selects the agent for one message. Use `/status` to check the selection.
 
-`/codex` in a topic turns this around for that topic: messages without a
-prefix go to Codex, and a message that starts with `claude:` goes to Claude.
-`/claude` switches the topic back. The choice is saved in `state.json` as
-`agent`. `DEFAULT_AGENT=codex` in `config.env` does the same for every topic
-without its own choice. Scheduled turns and photos of an album without a
-caption also go to the topic's agent. `/status` shows where messages go. Codex reads a folder's `AGENTS.md`,
-and the bridge tells it to read `CLAUDE.md` when there is no `AGENTS.md`
-(`project_doc_fallback_filenames`).
+The bridge stores topic overrides in the `agent` field of `state.json`.
+Topics without an override use `DEFAULT_AGENT` from `config.env`.
+The topic default also applies to scheduled tasks and photos without
+captions.
 
-- **One Codex thread per topic.** The bridge runs `codex exec` in the topic's
+Codex reads instructions from `AGENTS.md`. The [Codex runner](../bridge/barney_bridge/codex.py)
+sets `project_doc_fallback_filenames`
+so that Codex reads `CLAUDE.md` if `AGENTS.md` is absent.
+
+- **Thread management.** The bridge runs `codex exec` in the topic's
   folder and saves the thread ID in `state.json` as `codex_thread_id`. The next
   `codex:` message resumes it with `codex exec resume`. If the thread is gone,
   a new one starts. `/new` clears both the Claude session and the Codex thread.
 - **Separate histories.** Claude and Codex do not see each other's messages.
   They share only the files in the folder.
-- **Next to Claude.** A Codex message does not wait for Claude's turn. Codex
-  messages wait for each other, and messages that arrive together run as one.
+- **Concurrent requests.** Codex can process a request while Claude Code
+  runs. The bridge queues additional Codex requests. It combines messages
+  that arrive together into a single request.
   A silent "⏳ Codex working" status shows progress. The reply starts with
   **Codex**.
-- **Permissions.** Codex has the same freedom as Claude: it runs with
-  `--dangerously-bypass-approvals-and-sandbox`, as Claude runs with
-  `bypassPermissions`. Both can write to mounted host projects.
+- **Permissions.** Codex uses `--dangerously-bypass-approvals-and-sandbox`.
+  Claude Code uses `bypassPermissions`. Both agents can write to mounted
+  host projects.
 - **Files.** Codex sends a file by putting a `MEDIA:/absolute/path` line in its
   final message. The bridge removes the line, sends the file with the same rules
   as `send_file`, and adds a warning to the reply if a file cannot go. The bridge
@@ -358,6 +358,6 @@ A restart stops turns in progress.
 The bridge uses the first `claude` on `PATH`. Set `BARNEY_CLAUDE_CLI` to use
 another CLI.
 
-## Known gaps
+## Limitations
 
 - Voice messages arrive as audio files. Nothing transcribes them.

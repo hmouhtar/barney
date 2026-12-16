@@ -1,15 +1,18 @@
 # Development and validation
 
-Hermes is the active runtime. Read [Hermes operation](hermes.md) and the shared
-[workspace rules](../workspace/AGENTS.md) before changing it. The former
-custom `gateway/` implementation, the legacy voice runtime, and the cc-connect
-fallback runtime have been removed.
+Read the [Hermes operating instructions](hermes.md) and the shared
+[workspace rules](../workspace/AGENTS.md) before you change the runtime.
 
-Write short, clear documentation with active voice and consistent terms. Use one
-instruction per sentence. Do not use em dashes or en dashes. Preserve exact
-syntax and the target project's conventions.
+## Documentation standard
 
-## Before an edit
+Use ASD-STE100 Simplified Technical English for all project documentation.
+Use short sentences and active voice. Give one instruction per sentence.
+Use the same term for each component throughout the documentation.
+Name each section after the component, operation or procedure it describes.
+Preserve command syntax, file names and configuration keys.
+Do not use em dashes or en dashes.
+
+## Change preparation
 
 1. Run `git status --short` and inspect existing changes in the affected files.
 2. Confirm the active runtime and distinguish source defaults from live settings.
@@ -126,5 +129,5 @@ Telegram polling health, and the dashboard login. A process check alone is not
 an end-to-end delivery test. Use a user-initiated Telegram task for final delivery
 verification. Do not send unsolicited test messages or replay uncertain actions.
 
-Historical test counts are not current gates. Report which tests actually ran
-for the change, any skipped integration checks, and whether a restart occurred.
+Record the tests that ran and their results. Identify any integration tests
+that you skipped. Record any service restart.

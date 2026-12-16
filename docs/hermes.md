@@ -1,15 +1,17 @@
 # Hermes operation
 
-The [Telegram bridge](telegram-bridge.md) owns
-Barney's Telegram bot. Hermes runs with `platforms.telegram.enabled: false`
-for the dashboard. Telegram sections below describe Hermes
-when its Telegram platform is enabled again.
+The [Telegram bridge](telegram-bridge.md) polls the bot. Hermes provides
+the dashboard and manages provider sessions. Keep
+`platforms.telegram.enabled: false` in Hermes while the bridge runs.
+The Hermes Telegram procedures in this guide apply only to installations
+that use the Hermes Telegram interface.
 
-This is the Hermes runtime guide. The pinned Hermes source is installed at
-`/opt/hermes`. Barney pins Hermes v0.22.2 at commit
-`d923a5eb487a17c0a68801bba9ef0f56c81040a8` and uses its native OpenAI/Codex
-Responses runtime. This release uses a Python 3.14 virtual environment. The AGY provider is patched separately.
-[README](../README.md) covers host setup and normal commands.
+The image installs Hermes v0.22.2 in `/opt/hermes` at commit
+`d923a5eb487a17c0a68801bba9ef0f56c81040a8`. This version uses a Python 3.14
+virtual environment and the native OpenAI Responses runtime for Codex.
+The image applies the AGY provider patches separately.
+
+See the [README](../README.md) for installation and host commands.
 
 ## Configuration and state
 
@@ -144,7 +146,7 @@ The production web UI is built into the image. The startup script uses
 `hermes dashboard --host 0.0.0.0 --port 9119 --no-open --skip-build`.
 Logs are in `/home/node/.hermes/logs/dashboard.log`.
 
-## Instructions: keep SOUL and AGENTS separate
+## Instruction files
 
 `config/hermes-SOUL.md` owns Hermes identity and the parent Telegram coordinator
 policy. `workspace/AGENTS.md` owns shared operational rules for every engine and
@@ -265,7 +267,7 @@ Use `/new` for a fresh conversation after instruction changes or when starting
 from a recorded handoff. It resets active conversation context; it is not a
 delivery fix. Preserve unfinished work before using it.
 
-### Restart health
+### Service checks after restart
 
 Startup can take several minutes under container load. Check current gateway
 state in `/home/node/.hermes/gateway_state.json`, including `updated_at`, process

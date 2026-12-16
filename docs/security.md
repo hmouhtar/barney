@@ -1,15 +1,16 @@
 # Trust model
 
-Barney assumes one trusted operator. Treat access to a permitted Telegram
-account as access to the projects mounted in Barney. Start with a disposable
-project and a private group whose membership you control.
+Barney is designed for one trusted operator. An authorized Telegram user
+can instruct either agent to change files in mounted projects. Use a private
+group. Restrict group membership. Test the configuration with a temporary
+project before you mount a working repository.
 
-## Where access crosses a boundary
+## Access controls
 
 | Surface | What Barney checks | What the operator controls |
 | --- | --- | --- |
-| [Telegram](../bridge/barney_bridge/bot.py) | The group ID and allowed sender IDs gate commands and messages. The folder mapping selects a working directory. | Everyone in the group can read replies. Keep membership small. Review quoted messages, attachments and project instructions before asking an agent to act on them. |
-| [Docker](../docker-compose.yml) | The default host bindings for the dashboard and noVNC use loopback. | The container runs privileged for nested Docker. Its writable mounts include the source checkout. Review host scripts before running them. Keep unrelated projects off the mount list. |
+| [Telegram](../bridge/barney_bridge/bot.py) | The bridge checks the group ID and sender ID. The topic determines the working directory. | Everyone in the group can read replies. Keep membership small. Review quoted messages, attachments and project instructions before asking an agent to act on them. |
+| [Docker](../docker-compose.yml) | By default, Docker binds the dashboard and noVNC ports to the host loopback interface. | The container runs privileged for nested Docker. Its writable mounts include the source checkout. Review host scripts before running them. Keep unrelated projects off the mount list. |
 | [Agent processes](../bridge/barney_bridge/) | Each folder has distinct session identifiers and queues. | Both runners bypass interactive approval checks. They share a filesystem and can read files available to the container user. Use a separate machine or VM for work you do not trust. |
 | [Mac channel](mac-helper.md) | The channel checks a shared token, tracks request IDs and accepts a single active job. | The native worker uses Mac permissions. Its supervisor can confirm the development channel warning and the documented SketchUp-only prompt. Review those settings before enabling it. |
 | [SketchUp](sketchup.md) | The plugin authenticates requests and listens on loopback. | The Ruby API runs as the signed-in Mac user. The shared token is accessible to the container. Enable this integration only on a trusted host. |
@@ -38,7 +39,7 @@ for the scope of privileged mode.
 - Back up the home volume and project folders before a reset. The host
   command `./barney nuke` deletes named volumes.
 
-## Before publishing a branch
+## Publication checks
 
 Review the complete outgoing history. A clean final tree can still carry
 earlier commits with private data. Run these checks from the repository root
