@@ -1,0 +1,14 @@
+[project]
+name = "barney-bridge"
+version = "0.1.0"
+description = "Telegram forum topics to Claude Code and Codex, one project folder per topic"
+requires-python = ">=3.11"
+dependencies = [
+    "claude-agent-sdk==0.2.168",
+    "python-telegram-bot==22.8",
+]
+
+# The image installs only the dependencies. The code runs from the mounted
+# source, so a code change needs a bridge restart, not an image rebuild.
+[tool.uv]
+package = false

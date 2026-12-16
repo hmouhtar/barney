@@ -1,0 +1,86 @@
+model:
+  provider: antigravity
+  default: gemini-3.1-pro-high
+  openai_runtime: auto
+
+providers:
+  antigravity:
+    name: Google Antigravity (agy)
+    api: http://127.0.0.1:8787/v1
+    key_env: HERMES_ANTIGRAVITY_API_KEY
+    transport: openai_chat
+    session_affinity_header: X-Hermes-Session
+
+terminal:
+  backend: local
+  cwd: /workspace
+
+agent:
+  reasoning_overrides:
+    gpt-6.1-sol: high
+    gpt-6-astra: high
+    gpt-6-astra-900k: high
+    gpt-6-sol: high
+    gpt-6-sol-900k: high
+    gpt-6-terra: high
+    gpt-6-luna: high
+    gpt-6-luna-900k: high
+    gpt-5.6-sol: high
+    gpt-5.6-sol-900k: high
+    gpt-5.6-terra: high
+    gpt-5.6-terra-900k: high
+    gpt-5.6-luna: high
+    gpt-5.6-luna-900k: high
+    gpt-5.5: high
+    gpt-5.3-codex-spark: high
+  disabled_toolsets:
+    - browser
+
+approvals:
+  mode: "off"
+
+delegation:
+  max_iterations: 250
+  max_concurrent_children: 4
+  max_spawn_depth: 1
+  subagent_auto_approve: true
+
+auxiliary:
+  background_review:
+    enabled: false
+
+display:
+  tool_progress: all
+  interim_assistant_messages: true
+  long_running_notifications: true
+  busy_input_mode: steer
+
+platforms:
+  telegram:
+    # The Telegram bridge polls Barney's bot. Two pollers on one token fail.
+    enabled: false
+    extra:
+      drop_pending_on_cold_boot: false
+      command_menu:
+        priority_mode: prepend
+        priority:
+          - bg
+          - btw
+          - queue
+          - model
+          - status
+          - stop
+
+mcp_servers:
+  chrome:
+    command: npx
+    args:
+      - -y
+      - chrome-devtools-mcp@latest
+      - --browser-url
+      - http://127.0.0.1:9222
+      - --no-usage-statistics
+      - --workspace
+      - /workspace
+    timeout: 180
+    connect_timeout: 60

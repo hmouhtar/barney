@@ -1,12 +1,20 @@
 # runtime scratch mount - the big private-leak vector
 workspace/*
 !workspace/.gitkeep
+# live operating instructions - versioned, edited with care
+!workspace/AGENTS.md
+!workspace/CLAUDE.md
 # local secrets / config
 .env
 docker-compose.override.yml
+.venv/
+.barney-bridge/
+.claude-sessions/
+claude-oat
+config.env
+.env.*
+!.env.example
 .claude/
-# installed on first container start
-channel/node_modules/
 __pycache__/
 *.pyc
 # host runtime logs

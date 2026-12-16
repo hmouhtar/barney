@@ -1,0 +1,90 @@
+diff --git a/agent/session_source.py b/agent/session_source.py
+index 6cb706223a..08d9953e26 100644
+--- a/agent/session_source.py
++++ b/agent/session_source.py
+@@ -25,6 +25,9 @@ ATTENDED_SOURCES = UI_TRANSPORT_SOURCES | {"cli", "acp"}
+ 
+ 
+ def session_source_for(platform: Optional[str]) -> str:
++    # Delegated workers inherit transport context, but are not Telegram sessions.
++    if platform == "subagent":
++        return "subagent"
+     source = str(get_session_env("HERMES_SESSION_SOURCE", "") or "").strip()
+     single_query = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
+     explicit = get_session_env("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1"
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index 99d28e69cb..e06e208d44 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -1569,7 +1569,27 @@ class GatewayTurnMixin:
+         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
+         # if the binding still points at the session this run was launched against.
+         if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
+-            if session_entry.session_id == _run_start_session_id:
++            target_row = (await self._session_db.get_session(agent_result["session_id"])
++                          if self._session_db is not None else None)
++            target_config = (target_row or {}).get("model_config") or {}
++            if isinstance(target_config, str):
++                try:
++                    target_config = json.loads(target_config)
++                except (TypeError, ValueError):
++                    target_config = {}
++            if not isinstance(target_config, dict):
++                target_config = {}
++            # A worker id is never a compression continuation of its spawning
++            # session. Inherited markers on genuine continuations name an older
++            # ancestor, so compare the marker to this run's starting session.
++            is_worker = bool(target_row) and (
++                target_row.get("source") == "subagent"
++                or target_config.get("_delegate_from") == _run_start_session_id
++            )
++            if is_worker:
++                logger.error("Rejected delegated worker %s as gateway continuation of %s",
++                             agent_result["session_id"], _run_start_session_id)
++            elif session_entry.session_id == _run_start_session_id:
+                 session_entry.session_id = agent_result["session_id"]
+                 # The held turn lease follows the rotation (persistence writes to the NEW id).
+                 self._rebind_turn_lease(_quick_key, run_generation, session_entry.session_id)
+diff --git a/gateway/session_recovery.py b/gateway/session_recovery.py
+index 6bcaa449da..973caee5dc 100644
+--- a/gateway/session_recovery.py
++++ b/gateway/session_recovery.py
+@@ -140,7 +140,27 @@ class SessionRecoveryMixin:
+     def _create_entry_from_recovered_row(
+         self, *, row: dict[str, Any], session_key: str, source: SessionSource, now: datetime,
+     ) -> SessionEntry:
+-        from gateway.session import SessionEntry
++        from gateway.session import SessionEntry, sanitize_model_override
++
++        # The routing index can be rebuilt from a durable session row. Preserve
++        # the chosen model rather than silently using the profile default.
++        config = row.get("model_config") or {}
++        if isinstance(config, str):
++            try:
++                config = json.loads(config)
++            except (TypeError, ValueError):
++                config = {}
++        if not isinstance(config, dict):
++            config = {}
++        runtime = config.get("gateway_runtime") or {}
++        if not isinstance(runtime, dict):
++            runtime = {}
++        override = {k: config.get(k) for k in ("model", "provider", "base_url")}
++        if not runtime.get("fallback_active"):
++            override["model"] = override["model"] or row.get("model")
++            for k in ("provider", "base_url"):
++                override[k] = override[k] or runtime.get(k)
++        model_override = sanitize_model_override(override) if override.get("model") else None
+ 
+         def _ts(value, default: datetime) -> datetime:
+             try:
+@@ -161,7 +181,8 @@ class SessionRecoveryMixin:
+             session_key=session_key, session_id=str(row["id"]), created_at=created_at,
+             updated_at=updated_at, origin=source, display_name=source.chat_name,
+             platform=source.platform, chat_type=source.chat_type,
+-            reset_had_activity=bool(had_activity), transport_profile=transport_profile_of(source))
++            reset_had_activity=bool(had_activity), transport_profile=transport_profile_of(source),
++            model_override=model_override)
+ 
+     def _find_gateway_session_row(
+         self, *, session_key: str, source: SessionSource, allow_peer_fallback: bool,

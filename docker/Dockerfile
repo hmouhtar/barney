@@ -1,17 +1,17 @@
 # Barney's image definition.
 #
-# This file is bind-mounted into the container at /workspace/docker, so Barney
+# This file is bind-mounted into the container at /workspace/src/docker, so Barney
 # can edit it himself. Changes only take effect when a human runs
 # `docker compose up -d --build` on the host -- that build step is the review
 # gate. Read the diff before you run it: an agent with permissions skipped can
-# bake anything in here, including a rewrite of the token gate on the
-# internet-facing channel server.
-FROM node:24-bookworm-slim
+# bake anything in here.
+FROM node:26-bookworm-slim
 
 # Core dev toolchain available to the agent inside the sandbox.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git gnupg less procps unzip zip \
       ripgrep jq tmux vim nano openssh-client \
+      dbus-x11 gnome-keyring \
       python3 python3-pip python3-venv \
       build-essential \
   && rm -rf /var/lib/apt/lists/*
@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       xvfb fluxbox x11vnc novnc websockify \
       chromium \
-      espeak-ng libespeak-ng1 \
       fonts-liberation fonts-noto-color-emoji \
   && rm -rf /var/lib/apt/lists/*
 
@@ -34,7 +33,17 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+ARG CLAUDE_VERSION=2.1.303
+ARG CODEX_VERSION=0.177.4
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_VERSION} @openai/codex@${CODEX_VERSION}
+
+# Antigravity CLI (agy), Google's current terminal agent CLI. The official
+# installer verifies the downloaded release with the published SHA-512 hash.
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin
+
+# OpenCode CLI. Its saved Zen credential gives Hermes the opencode-zen provider.
+RUN curl -fsSL https://opencode.ai/install | bash \
+  && install -m 0755 /root/.opencode/bin/opencode /usr/local/bin/opencode
 
 # Bitwarden CLI, for the assistant's own credential vault.
 # Baked into the image so a container rebuild can't wipe it - the vault state
@@ -46,44 +55,45 @@ RUN npm install -g @bitwarden/cli
 # uv, for Python projects.
 RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh
 
-# Bun. Required by Anthropic's official Telegram channel plugin, whose MCP server
-# runs on it -- without Bun on PATH the channel silently never connects.
-RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash
+# Hermes Agent and the Antigravity provider. Both source trees are pinned so a
+# rebuild cannot silently install a different gateway or provider.
+ARG HERMES_COMMIT=d923a5eb487a17c0a68801bba9ef0f56c81040a8
+ARG HERMES_ANTIGRAVITY_COMMIT=ae8797100786b136449203a6864c458a26d6acc0
+RUN git init /opt/hermes \
+  && git -C /opt/hermes remote add origin https://github.com/NousResearch/hermes-agent.git \
+  && git -C /opt/hermes fetch --depth 1 origin "${HERMES_COMMIT}" \
+  && git -C /opt/hermes checkout --detach FETCH_HEAD \
+  && git init /opt/hermes-antigravity-provider \
+  && git -C /opt/hermes-antigravity-provider remote add origin https://github.com/Aryan-Pardeshi/hermes-antigravity-provider.git \
+  && git -C /opt/hermes-antigravity-provider fetch --depth 1 origin "${HERMES_ANTIGRAVITY_COMMIT}" \
+  && git -C /opt/hermes-antigravity-provider checkout --detach FETCH_HEAD
+# Hermes pins Python 3.14, which uv downloads. Keep that interpreter outside
+# /root so the node user can run the virtual environment.
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+RUN cd /opt/hermes \
+  && UV_PROJECT_ENVIRONMENT=/opt/hermes/.venv uv sync --frozen --extra all --extra messaging \
+  && uv pip install --python /opt/hermes/.venv/bin/python --no-cache-dir \
+       -e /opt/hermes-antigravity-provider \
+  && ln -s /opt/hermes/.venv/bin/hermes /usr/local/bin/hermes \
+  && ln -s /opt/hermes/.venv/bin/hermes-antigravity /usr/local/bin/hermes-antigravity \
+  && printf 'docker\n' > /opt/hermes/.install_method
 
-# Kokoro TTS: natural-sounding speech on CPU, no API key, no cloud. Replaces
-# the phone browser's robotic speechSynthesis voice. ~353MB of model weights.
-RUN python3 -m venv /opt/kokoro \
-  && /opt/kokoro/bin/pip install --no-cache-dir kokoro-onnx soundfile flask
-RUN mkdir -p /opt/kokoro/models \
-  && curl -fsSL -o /opt/kokoro/models/kokoro-v1.0.onnx \
-       https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx \
-  && curl -fsSL -o /opt/kokoro/models/voices-v1.0.bin \
-       https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
-
-# Whisper STT: transcribes audio the phone records with getUserMedia+MediaRecorder.
-# This is the ONLY way to have voice both ways on iOS -- getUserMedia coexists with
-# audio playback (video calls prove it), unlike webkitSpeechRecognition which goes
-# permanently deaf after any playback. faster-whisper pulls PyAV, which bundles
-# ffmpeg, so it decodes the mp4/AAC that iOS Safari's MediaRecorder produces.
-# Model pre-downloaded so the first press doesn't stall on a fetch.
-RUN python3 -m venv /opt/whisper \
-  && /opt/whisper/bin/pip install --no-cache-dir faster-whisper flask \
-  && /opt/whisper/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8', download_root='/opt/whisper/models')"
-
-# Tailscale, so a phone on the tailnet can SSH straight into this container
-# (Tailscale SSH -- tailscaled is the SSH server, no sshd, no keys). tailscaled
-# is started AS ROOT by the host-side `barney tailscale` command via
-# `docker exec -u root`, deliberately NOT from the entrypoint (which runs as
-# node) and with NO sudo in this image: the agent cannot start, stop, or
-# reconfigure it, and the root-owned control socket keeps the `tailscale` CLI
-# off-limits to it too. Userspace networking mode: no TUN device, no extra
-# capabilities, and no SOCKS proxy -- the tailnet can reach in, but processes
-# in here get no route out to your other tailnet devices.
+# Tailscale SSH uses tailscaled as its server. The entrypoint starts the
+# userspace daemon as node, with state and socket in /workspace/.tailscale.
+# The agent can reconfigure that daemon.
 RUN curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
       -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
   && echo "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian bookworm main" \
       > /etc/apt/sources.list.d/tailscale.list \
   && apt-get update && apt-get install -y --no-install-recommends tailscale \
+  && rm -rf /var/lib/apt/lists/*
+
+# cloudflared runs the optional desktop connector (container/desk-tunnel.sh).
+RUN curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
+      -o /usr/share/keyrings/cloudflare-main.gpg \
+  && echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared bookworm main" \
+      > /etc/apt/sources.list.d/cloudflared.list \
+  && apt-get update && apt-get install -y --no-install-recommends cloudflared \
   && rm -rf /var/lib/apt/lists/*
 
 # Docker-in-Docker: Barney's OWN daemon (daemon + CLI + containerd + runc), so it
@@ -122,26 +132,25 @@ RUN ARCH="$(dpkg --print-architecture)" \
   && install -m 0755 /tmp/ddev/ddev /tmp/ddev/ddev-hostname /tmp/ddev/mkcert /usr/local/bin/ \
   && rm -rf /tmp/ddev /tmp/ddev.tar.gz
 
-# gVisor (runsc): the sandbox runtime for the PixelHawk "AI workflows" browser
-# AGENTS, which drive untrusted web content and so must run kernel-isolated. It
-# is registered as a Docker runtime on Barney's INNER daemon, so a run can be
-# launched with `docker run --runtime=runsc ...` and gets its own guest kernel
+# gVisor (runsc): an optional sandbox runtime for browser agents that
+# process untrusted web content. The nested Docker daemon registers it
+# as a runtime. Use `docker run --runtime=runsc ...` to launch a container
+# with its own guest kernel
 # (gVisor's userspace kernel) instead of sharing the host's. Installed via
 # gVisor's official checksum-verified method for the build arch (aarch64/x86_64);
 # systrap platform needs no hardware virtualization (works KVM-less, nested).
 # NOTE: --ignore-cgroups is required ONLY because this image itself runs as a
 # nested cgroup-v2 container; on a real bare-metal host drop it to regain
 # per-sandbox resource limits.
-RUN ARCH="$(uname -m)" \
+RUN apt-get update && apt-get install -y --no-install-recommends zstd \
+  && rm -rf /var/lib/apt/lists/* \
+  && ARCH="$(uname -m)" \
   && URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}" \
-  && curl -fsSL -o /tmp/runsc "${URL}/runsc" \
-  && curl -fsSL -o /tmp/runsc.sha512 "${URL}/runsc.sha512" \
-  && curl -fsSL -o /tmp/containerd-shim-runsc-v1 "${URL}/containerd-shim-runsc-v1" \
-  && curl -fsSL -o /tmp/containerd-shim-runsc-v1.sha512 "${URL}/containerd-shim-runsc-v1.sha512" \
-  && ( cd /tmp && sha512sum -c runsc.sha512 && sha512sum -c containerd-shim-runsc-v1.sha512 ) \
-  && chmod a+rx /tmp/runsc /tmp/containerd-shim-runsc-v1 \
-  && mv /tmp/runsc /tmp/containerd-shim-runsc-v1 /usr/local/bin/ \
-  && rm -f /tmp/runsc.sha512 /tmp/containerd-shim-runsc-v1.sha512
+  && curl -fsSL -o /tmp/gvisor.tar.zstd "${URL}/gvisor.tar.zstd" \
+  && curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "${URL}/gvisor.tar.zstd.sha512" \
+  && ( cd /tmp && sha512sum -c gvisor.tar.zstd.sha512 ) \
+  && tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin \
+  && rm -f /tmp/gvisor.tar.zstd /tmp/gvisor.tar.zstd.sha512
 RUN mkdir -p /etc/docker \
   && printf '%s\n' \
      '{' \
@@ -154,7 +163,7 @@ RUN mkdir -p /etc/docker \
      '}' > /etc/docker/daemon.json
 
 # Claude Code refuses --dangerously-skip-permissions as root, so we run as the
-# stock non-root `node` user. This is the reason the flag is safe to use here.
+# stock non-root `node` user. This does not isolate a privileged Docker member.
 RUN mkdir -p /workspace && chown -R node:node /workspace
 
 # Baked fallback copies of everything Barney can edit. These are used ONLY if
@@ -162,27 +171,103 @@ RUN mkdir -p /workspace && chown -R node:node /workspace
 # mounted source wins, so edits apply on a restart with no rebuild.
 COPY --chown=node:node container/ /opt/barney/container/
 COPY --chown=node:node config/ /opt/barney/config/
-COPY --chown=node:node channel/ /opt/barney/channel/
-RUN chmod +x /opt/barney/container/*.sh /opt/barney/config/hooks/*.py \
-    && cp /opt/barney/container/kokoro-tts.py /opt/kokoro/tts.py \
-    && cp /opt/barney/container/whisper-stt.py /opt/whisper/stt.py \
-    && cd /opt/barney/channel && npm install --omit=dev --no-audit --no-fund \
-    && chmod -R a+rX /opt/barney/channel
+RUN chmod +x /opt/barney/container/*.sh
 
 # Thin shims on PATH. Each prefers the mounted source (so Barney's edits apply
 # on the next restart) and falls back to the baked copy if unmounted.
-RUN for s in entrypoint barney-session desktop; do \
+RUN for s in entrypoint desktop; do \
       printf '#!/usr/bin/env bash\nfor b in /workspace/src /opt/barney; do [ -f "$b/container/%s.sh" ] && exec bash "$b/container/%s.sh" "$@"; done\nexec "$@"\n' "$s" "$s" \
         > /usr/local/bin/$s.sh && chmod +x /usr/local/bin/$s.sh; \
     done
 
+# Isolate AGY continuations, convert cumulative usage to request deltas, avoid
+# repeated tool schemas, exclude AGY's inherited MCP tools, and fail once when
+# AGY reports success without usable output.
+# Keep this late in the image so patch iterations do not
+# invalidate the large browser and sandbox layers above.
+COPY patches/hermes-antigravity-context-continuity.patch /tmp/hermes-antigravity-context-continuity.patch
+COPY patches/hermes-antigravity-headless-permissions.patch /tmp/hermes-antigravity-headless-permissions.patch
+RUN git -C /opt/hermes-antigravity-provider apply /tmp/hermes-antigravity-context-continuity.patch \
+  && rm /tmp/hermes-antigravity-context-continuity.patch \
+  && git -C /opt/hermes-antigravity-provider apply /tmp/hermes-antigravity-headless-permissions.patch \
+  && rm /tmp/hermes-antigravity-headless-permissions.patch \
+  && /opt/hermes/.venv/bin/python /opt/barney/container/test/hermes-antigravity-continuity.test.py \
+  && /opt/hermes/.venv/bin/python /opt/barney/container/test/hermes-bootstrap.test.py
+
+# Prebuild the dashboard and terminal chat so container startup never tries to
+# install JavaScript dependencies into the root-owned Hermes checkout.
+RUN cd /opt/hermes \
+  && npm ci --include=dev --workspace web --workspace ui-tui --include-workspace-root \
+  && npm run build --workspace web \
+  && npm run build --workspace ui-tui
+
+# The stable Hermes release includes the newest-client Codex catalog and
+# account-scoped cache fixes. Run their upstream regressions without leaving
+# test dependencies in the runtime environment.
+RUN cd /opt/hermes \
+  && uv pip install --python .venv/bin/python --target /tmp/hermes-catalog-test-deps pytest==9.1.1 pytest-asyncio==1.3.0 \
+  && PYTHONPATH=/tmp/hermes-catalog-test-deps:/opt/hermes .venv/bin/python -m pytest tests/hermes_cli/test_codex_models.py tests/hermes_cli/test_models.py tests/hermes_cli/test_model_cache_swr.py tests/agent/test_codex_cloudflare_headers.py -q \
+  && rm -rf /tmp/hermes-catalog-test-deps
+
+# Native Blender and its Python API for geometry generation and CPU rendering.
+# Keep this late so adding Blender preserves the expensive layers above.
+RUN apt-get update && apt-get install -y --no-install-recommends blender \
+  && blender --background --factory-startup --python-exit-code 1 \
+       --python-expr 'import bpy; print("Blender Python ready:", bpy.app.version_string)' \
+  && rm -rf /var/lib/apt/lists/*
+
+# FreeCAD, the official release AppImage, extracted to the image disk. FreeCAD
+# cannot scan its material library on the Mac-shared /workspace mount, so an
+# extract there loads no materials and cannot open most documents. The check
+# fails the build unless the built-in materials load.
+ARG FREECAD_VERSION=1.1.4
+RUN ARCH="$(uname -m)" \
+  && NAME="FreeCAD_${FREECAD_VERSION}-Linux-${ARCH}-py311.AppImage" \
+  && URL="https://github.com/FreeCAD/FreeCAD/releases/download/${FREECAD_VERSION}" \
+  && cd /tmp \
+  && curl -fsSL -o "${NAME}" "${URL}/${NAME}" \
+  && curl -fsSL -o "${NAME}-SHA256.txt" "${URL}/${NAME}-SHA256.txt" \
+  && sha256sum -c "${NAME}-SHA256.txt" \
+  && chmod +x "${NAME}" && "./${NAME}" --appimage-extract >/dev/null \
+  && mv squashfs-root /opt/freecad && chmod -R a+rX /opt/freecad \
+  && rm -f "${NAME}" "${NAME}-SHA256.txt" \
+  && ln -s /opt/freecad/AppRun /usr/local/bin/freecad \
+  && ln -s /opt/freecad/usr/bin/freecadcmd /usr/local/bin/freecadcmd \
+  && HOME=/tmp/freecad-check freecadcmd -c "import Materials,sys; n=len(Materials.MaterialManager().Materials); print('FreeCAD materials:',n); sys.exit(0 if n>100 else 1)" \
+  && rm -rf /tmp/freecad-check
+
+# Keep per-topic model choices when Hermes reconstructs a routing entry, and
+# prevent delegated worker identities from replacing the parent Telegram topic.
+COPY patches/hermes-session-model-recovery.patch /tmp/hermes-session-model-recovery.patch
+COPY container/test/hermes-session-model-recovery.test.py /tmp/hermes-session-model-recovery.test.py
+RUN git -C /opt/hermes apply --check /tmp/hermes-session-model-recovery.patch \
+  && git -C /opt/hermes apply /tmp/hermes-session-model-recovery.patch \
+  && PYTHONPATH=/opt/hermes /opt/hermes/.venv/bin/python /tmp/hermes-session-model-recovery.test.py \
+  && rm /tmp/hermes-session-model-recovery.patch /tmp/hermes-session-model-recovery.test.py
+
+# Barney's Telegram bridge (bridge/): one forum topic per project folder, each
+# a Claude Code session in that folder. The image holds only its locked Python
+# dependencies; the code runs from /workspace/src/bridge. Private config and
+# state stay in /home/node/.barney-bridge.
+COPY bridge/pyproject.toml bridge/uv.lock /opt/barney-bridge/
+COPY bridge/barney_bridge /tmp/bridge-src/barney_bridge
+COPY bridge/tests /tmp/bridge-src/tests
+RUN cd /opt/barney-bridge \
+  && UV_PROJECT_ENVIRONMENT=/opt/barney-bridge/.venv uv sync --frozen --no-cache --python /usr/bin/python3 \
+  && PYTHONPATH=/tmp/bridge-src /opt/barney-bridge/.venv/bin/python -m unittest discover /tmp/bridge-src/tests \
+  && PYTHONPATH=/tmp/bridge-src /opt/barney-bridge/.venv/bin/python -c "import barney_bridge.bot" \
+  && rm -rf /tmp/bridge-src
+
 USER node
 WORKDIR /workspace
 
-# NOTE: do not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here. It blocks the
-# feature-flag fetch that gates the channels research preview, and channels are
-# how voice reaches this container.
 ENV BARNEY_HOME=/home/node/.barney \
+    HERMES_HOME=/home/node/.hermes \
+    HERMES_TUI_DIR=/opt/hermes/ui-tui \
+    HERMES_DISABLE_LAZY_INSTALLS=1 \
+    HERMES_ANTIGRAVITY_COMMAND=/usr/local/bin/agy \
+    HERMES_ANTIGRAVITY_PYTHON=/opt/hermes/.venv/bin/python \
+    HERMES_ANTIGRAVITY_API_KEY=local-bridge \
     NPM_CONFIG_UPDATE_NOTIFIER=false \
     DISPLAY=:99 \
     CHROME_BIN=/usr/bin/chromium

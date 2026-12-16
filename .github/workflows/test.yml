@@ -1,0 +1,33 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate source and Compose configuration
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          for patch in patches/*.patch; do git apply --stat "$patch"; done
+          bash -n barney
+          for script in container/*.sh host/*.sh mac/*.sh sketchup/*.sh; do bash -n "$script"; done
+          python3 -m compileall -q bridge/barney_bridge bridge/tests container mac sketchup
+      - name: Check browser cleanup and local transports
+        run: |
+          python3 container/test/chrome-tab-cleanup.test.py
+          python3 -B -m unittest discover -s mac/tests
+          python3 -B -m unittest sketchup/test_mcp_server.py
+      - name: Test both engines with the locked bridge dependencies
+        working-directory: bridge
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv-tools"
+          "$RUNNER_TEMP/uv-tools/bin/pip" install uv==0.8.3
+          export PATH="$RUNNER_TEMP/uv-tools/bin:$PATH"
+          uv sync --locked
+          .venv/bin/python -c 'from barney_bridge import bot, codex, runner, telegram_io'
+          .venv/bin/python -m unittest discover tests

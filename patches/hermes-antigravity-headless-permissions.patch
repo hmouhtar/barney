@@ -1,0 +1,26 @@
+diff --git a/hermes_antigravity/agy.py b/hermes_antigravity/agy.py
+--- a/hermes_antigravity/agy.py
++++ b/hermes_antigravity/agy.py
+@@ -156,6 +156,8 @@ def build_args(
+     """Assemble the `agy` argv for one request."""
+     args = [resolve_command(), "--model", model]
++    # Headless AGY cannot prompt for MCP approval inside Barney's Docker container.
++    args.append("--dangerously-skip-permissions")
+ 
+     if agent:
+         args += ["--agent", agent]
+     if conversation_id:
+diff --git a/hermes_antigravity/bridge.py b/hermes_antigravity/bridge.py
+--- a/hermes_antigravity/bridge.py
++++ b/hermes_antigravity/bridge.py
+@@ -323,9 +323,10 @@ def run_completion(
+     result = agy.run(
+         prompt,
+         model=model,
+         conversation_id=conversation_id,
+         effort=effort,
++        sandbox=False,  # Barney's Docker container is the execution boundary.
+     )
+ 
+     active_conversation_id = result.conversation_id or conversation_id
+     current_usage = _usage_snapshot(result.usage)

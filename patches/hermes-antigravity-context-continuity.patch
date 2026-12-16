@@ -1,0 +1,1322 @@
+diff --git a/agy-plugin/agents/hermes-passthrough.md b/agy-plugin/agents/hermes-passthrough.md
+index 9896b9d..f115ca1 100644
+--- a/agy-plugin/agents/hermes-passthrough.md
++++ b/agy-plugin/agents/hermes-passthrough.md
+@@ -2,6 +2,11 @@
+ name: hermes-passthrough
+ description: Inference passthrough for the Hermes Antigravity provider. No tools, no persona of its own.
+ tools: []
++inheritMcp: false
++mcpServers: []
++excludeDefaultComponents: true
++subagent: false
++commandExecutionPolicy: off
+ ---
+ 
+ The prompt you receive carries its own system instructions. Follow them exactly
+diff --git a/hermes_antigravity/agy.py b/hermes_antigravity/agy.py
+index a906ee4..6c52913 100644
+--- a/hermes_antigravity/agy.py
++++ b/hermes_antigravity/agy.py
+@@ -17,17 +17,15 @@ import time
+ from dataclasses import dataclass, field
+ from typing import Any, Iterator
+ 
+-from .prompt import PreparedPrompt, prepare_prompt
+ 
+ DEFAULT_COMMAND = "agy"
+ COMMAND_ENV_VARS = ("HERMES_ANTIGRAVITY_COMMAND", "AGY_CLI_PATH")
+ 
+-#: Agent with no tools at all — used for ordinary prompts. Cuts the injected
++#: Agent with no tools at all — used for all bridge prompts. Cuts the injected
+ #: toolset that otherwise costs roughly 24k input tokens per call.
+ PASSTHROUGH_AGENT = "hermes-passthrough"
+ 
+-#: Agent allowed to read files — used only when the prompt was too large for
+-#: argv and had to be handed over on disk.
++# Retained for upstream setup/plugin compatibility; inference never selects it.
+ READER_AGENT = "hermes-reader"
+ 
+ DEFAULT_TIMEOUT_SECONDS = 600
+@@ -48,6 +46,10 @@ class AgyError(RuntimeError):
+     """Raised when the `agy` CLI is missing, fails, or returns nothing usable."""
+ 
+ 
++class AgyNoUsableResponse(AgyError):
++    """AGY reported success but emitted neither assistant text nor a tool envelope."""
++
++
+ def resolve_command() -> str:
+     """Locate the `agy` executable, honouring env overrides."""
+     for env_var in COMMAND_ENV_VARS:
+@@ -144,7 +146,6 @@ class AgyResult:
+ def build_args(
+     *,
+     model: str,
+-    prepared: PreparedPrompt,
+     agent: str | None = None,
+     conversation_id: str = "",
+     json_schema_path: str = "",
+@@ -169,8 +170,7 @@ def build_args(
+     args += ["--output-format", "stream-json"]
+     args += ["--print-timeout", f"{timeout_seconds}s"]
+     args += ["--disable-slash-commands"]
+-    args += prepared.extra_args
+-    args += ["-p", prepared.argv_text]
++    args += ["--input-format", "stream-json"]
+     return args
+ 
+ 
+@@ -196,50 +196,42 @@ def run(
+     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+     agent: str | None = None,
+ ) -> AgyResult:
+-    """Run one prompt through `agy` and collect the result.
++    """Deliver one complete prompt through AGY's native NDJSON stdin protocol.
+ 
+-    Oversized prompts are written to a scoped workspace directory rather than
+-    argv, which requires an agent that can read files — see
+-    :data:`READER_AGENT`.
+-
+-    ``agent`` selects the `agy` agent: ``None`` picks one automatically, and an
+-    empty string omits ``--agent`` so `agy`'s default agent runs. The default
+-    agent is needed whenever ``json_schema_path`` is set, because `agy` only
+-    populates ``structured_output`` for the default agent — a custom agent
+-    returns the JSON as prose instead.
++    No prompt is passed in argv or handed to a model-operated file reader.
++    view_file truncates long reads, which previously let AGY answer stale
++    history without ever seeing the latest user message or external tool result.
++    Closing stdin ends the single-turn stream. subprocess.run.communicate drains
++    stdout/stderr concurrently while writing input, avoiding pipe deadlocks.
+     """
+-    prepared = prepare_prompt(prompt)
++    chosen_agent = PASSTHROUGH_AGENT if agent is None else agent
++    args = build_args(
++        model=model,
++        agent=chosen_agent,
++        conversation_id=conversation_id,
++        json_schema_path=json_schema_path,
++        effort=effort,
++        sandbox=sandbox,
++        timeout_seconds=timeout_seconds,
++    )
++    stdin_payload = json.dumps(
++        {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
++    ) + "\n"
+     try:
+-        chosen_agent = agent
+-        if chosen_agent is None:
+-            chosen_agent = READER_AGENT if prepared.used_file else PASSTHROUGH_AGENT
+-
+-        args = build_args(
+-            model=model,
+-            prepared=prepared,
+-            agent=chosen_agent,
+-            conversation_id=conversation_id,
+-            json_schema_path=json_schema_path,
+-            effort=effort,
+-            sandbox=sandbox,
+-            timeout_seconds=timeout_seconds,
++        completed = subprocess.run(
++            args,
++            input=stdin_payload,
++            capture_output=True,
++            text=True,
++            encoding="utf-8",
++            timeout=timeout_seconds + 60,
++            check=False,
++            creationflags=no_window_flags(),
+         )
+-
+-        try:
+-            completed = subprocess.run(
+-                args,
+-                capture_output=True,
+-                text=True,
+-                timeout=timeout_seconds + 60,
+-                check=False,
+-                creationflags=no_window_flags(),
+-            )
+-        except subprocess.TimeoutExpired as exc:
+-            raise AgyError(
+-                f"'agy' did not finish within {timeout_seconds + 60}s."
+-            ) from exc
+-    finally:
+-        prepared.cleanup()
++    except subprocess.TimeoutExpired as exc:
++        raise AgyError(
++            f"'agy' did not finish within {timeout_seconds + 60}s."
++        ) from exc
+ 
+     events = list(_iter_events(completed.stdout))
+     if not events:
+@@ -248,6 +240,7 @@ def run(
+ 
+     result = AgyResult(events=events)
+     text_parts: list[str] = []
++    error_detail = ""
+ 
+     for event in events:
+         kind = event.get("event")
+@@ -264,6 +257,7 @@ def run(
+         elif kind == "result":
+             payload = event.get("result") or {}
+             result.status = str(payload.get("status", ""))
++            error_detail = str(payload.get("error") or payload.get("message") or "")
+             result.usage = payload.get("usage") or {}
+             result.conversation_id = (
+                 str(payload.get("conversation_id", "")) or result.conversation_id
+@@ -276,10 +270,23 @@ def run(
+ 
+     result.text = "".join(text_parts).strip()
+ 
+-    if result.status and result.status != "SUCCESS":
++    if completed.returncode != 0 or result.status != "SUCCESS":
+         raise AgyError(
+-            f"'agy' returned status {result.status}. "
+-            f"{(completed.stderr or '').strip()[:300]}"
++            f"'agy' returned status {result.status or 'MISSING_RESULT'} (exit {completed.returncode}). "
++            f"{(completed.stderr or error_detail).strip()[:1000]}"
++        )
++
++    structured = result.structured_output or {}
++    structured_has_output = bool(
++        str(structured.get("content", "")).strip()
++        or structured.get("tool_calls")
++    )
++    if not result.text and not structured_has_output:
++        detail = (completed.stderr or "").strip()
++        suffix = f" {detail[:500]}" if detail else ""
++        raise AgyNoUsableResponse(
++            "AGY reported SUCCESS but produced no assistant text or tool call."
++            + suffix
+         )
+     return result
+ 
+@@ -294,53 +301,14 @@ def stream(
+     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+     agent: str | None = None,
+ ) -> Iterator[dict[str, Any]]:
+-    """Yield `agy` NDJSON events as they arrive.
+-
+-    :func:`run` waits for the process to exit, so the caller sees nothing until
+-    the whole answer exists. Streaming does not shrink the fixed startup cost —
+-    measured at roughly 10s before `agy` emits its first event — but for a long
+-    answer it is the difference between watching it appear and staring at a
+-    blank screen until it is finished.
++    """Yield validated events after the buffered stdin request completes.
+ 
+-    Only safe for turns without tools: a tool call is not decidable until the
+-    reply is complete.
++    The HTTP bridge also buffers before sending headers so failures can carry
++    the correct HTTP status. Keep this lower-level compatibility helper on the
++    same complete-prompt transport; do not reintroduce the file-reader path.
+     """
+-    prepared = prepare_prompt(prompt)
+-    process = None
+-    try:
+-        chosen_agent = agent
+-        if chosen_agent is None:
+-            chosen_agent = READER_AGENT if prepared.used_file else PASSTHROUGH_AGENT
+-
+-        args = build_args(
+-            model=model,
+-            prepared=prepared,
+-            agent=chosen_agent,
+-            conversation_id=conversation_id,
+-            effort=effort,
+-            sandbox=sandbox,
+-            timeout_seconds=timeout_seconds,
+-        )
+-
+-        process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+-            args,
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.DEVNULL,
+-            text=True,
+-            bufsize=1,
+-            creationflags=no_window_flags(),
+-        )
+-        assert process.stdout is not None
+-        for line in process.stdout:
+-            line = line.strip()
+-            if not line.startswith("{"):
+-                continue
+-            try:
+-                yield json.loads(line)
+-            except json.JSONDecodeError:
+-                continue
+-        process.wait(timeout=30)
+-    finally:
+-        if process is not None and process.poll() is None:
+-            process.kill()
+-        prepared.cleanup()
++    result = run(
++        prompt, model=model, conversation_id=conversation_id, effort=effort,
++        sandbox=sandbox, timeout_seconds=timeout_seconds, agent=agent,
++    )
++    yield from result.events
+diff --git a/hermes_antigravity/bridge.py b/hermes_antigravity/bridge.py
+index 6bfb7e8..f1fd152 100644
+--- a/hermes_antigravity/bridge.py
++++ b/hermes_antigravity/bridge.py
+@@ -16,8 +16,12 @@ credential is handled: `agy` performs its own OAuth and keeps its own token.
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import time
++import threading
++from collections import OrderedDict
++from dataclasses import dataclass
+ import uuid
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from typing import Any
+@@ -30,20 +34,261 @@ DEFAULT_PORT = 8787
+ #: Maps an OpenAI-style reasoning hint onto agy's --effort flag.
+ EFFORT_VALUES = {"low", "medium", "high"}
+ 
+-#: Conversation ids keyed by the caller's conversation fingerprint, so
+-#: follow-up turns resume with --conversation instead of resending history.
+-_CONVERSATIONS: dict[str, str] = {}
++@dataclass(frozen=True)
++class _Continuation:
++    conversation_id: str
++    message_count: int
++    transcript_fingerprint: str
++    request_fingerprint: str
++    usage: dict[str, int]
++
++
++# An assistant tool-call ID is an acknowledgement token unique to one response.
++# Text replies require an explicit Hermes affinity scope plus exact transcript
++# acknowledgement. Opening text and the affinity header alone are NOT identity.
++# Entries are consumed atomically before inference, so retries/concurrent forks
++# cannot append to the same mutable AGY conversation. Eviction only loses reuse.
++_CONTINUATIONS: OrderedDict[str, _Continuation] = OrderedDict()
++_CONTINUATIONS_LOCK = threading.Lock()
++_MAX_CONTINUATIONS = 256
++_USAGE_COUNTERS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")
++_MAX_AGY_PROMPT_BYTES = 160_000
++_MAX_CURRENT_REQUEST_BYTES = 32_000
++_OMITTED_CONTEXT = (
++    "\n\n# OMITTED MIDDLE CONTEXT\n"
++    "[The adapter omitted older middle context to keep the current request and recent "
++    "messages inside AGY's reliable input window.]\n\n"
++)
++_OMITTED_REQUEST = "\n[... middle of current request omitted by adapter ...]\n"
++
++
++def _agy_error_status(error: Exception) -> int:
++    """Preserve actionable AGY failures instead of flattening them to 502."""
++    if isinstance(error, agy.AgyNoUsableResponse):
++        # Deterministic adapter/agent failure. A 4xx response prevents Hermes
++        # from replaying the same large prompt three times and burning quota.
++        return 422
++    message = str(error).lower()
++    if "resource_exhausted" in message or "individual quota" in message or "code 429" in message:
++        return 429
++    return 502
++
++
++def _fingerprint(value: object) -> str:
++    encoded = json.dumps(
++        value,
++        ensure_ascii=False,
++        sort_keys=True,
++        separators=(",", ":"),
++        default=str,
++    ).encode("utf-8")
++    return hashlib.sha256(encoded).hexdigest()
++
++
++def _canonical_arguments(value: Any) -> Any:
++    # Hermes rewrites valid JSON on the send path. Compare its meaning, while
++    # preserving malformed text exactly so repairs/changed calls reset reuse.
++    if isinstance(value, str):
++        try:
++            return json.dumps(json.loads(value), sort_keys=True, separators=(",", ":"))
++        except (ValueError, TypeError):
++            pass
++    return value
+ 
+ 
+-def _conversation_key(messages: list[dict[str, Any]]) -> str:
+-    """Stable key for a conversation, derived from its opening user turn."""
++def _transcript_fingerprint(messages: list[dict[str, Any]]) -> str:
++    # Compare the fields this text bridge actually sends to AGY. Hermes may add
++    # storage-only timestamps/reasoning/finish_reason or normalize None to "".
++    normalized = []
+     for message in messages:
+-        if message.get("role") == "user":
+-            return str(translate._stringify_content(message.get("content")))[:200]
++        row = {key: message[key] for key in ("role", "tool_call_id", "name") if key in message}
++        calls = message.get("tool_calls") or []
++        if calls:
++            row["tool_calls"] = [
++                {
++                    "id": call.get("id"),
++                    "type": call.get("type"),
++                    "function": {
++                        "name": (call.get("function") or {}).get("name"),
++                        "arguments": _canonical_arguments((call.get("function") or {}).get("arguments")),
++                    },
++                }
++                for call in calls
++            ]
++        row["content"] = translate._stringify_content(message.get("content")).strip()
++        normalized.append(row)
++    return _fingerprint(normalized)
++
++
++def _usage_snapshot(usage: dict[str, Any] | None) -> dict[str, int]:
++    """AGY print mode reports cumulative counters for the remote conversation."""
++    raw = usage or {}
++    if any(name not in raw for name in ("input_tokens", "output_tokens")):
++        raise agy.AgyError("AGY omitted usage counters; continuation discarded.")
++    try:
++        counters = {name: int(raw.get(name, 0) or 0) for name in _USAGE_COUNTERS}
++    except (ValueError, TypeError) as exc:
++        raise agy.AgyError("AGY returned invalid usage counters; continuation discarded.") from exc
++    if any(value < 0 for value in counters.values()):
++        raise agy.AgyError("AGY returned negative usage counters; continuation discarded.")
++    return counters
++
++
++def _request_usage(current: dict[str, int], previous: dict[str, int] | None) -> dict[str, Any]:
++    """Convert cumulative AGY counters to one OpenAI request's usage.
++
++    AGY input_tokens excludes cache_read_tokens (ModelUsageStats stores these
++    separately). OpenAI prompt_tokens INCLUDES cached tokens. Output includes
++    thinking; thinking_tokens is a detail, never added to output a second time.
++    A request can contain several AGY reader/model steps; their deltas all count.
++    A decreasing counter cannot be safely attributed to this request. Fail and
++    discard continuation rather than invent usage or subtract a stale baseline.
++    A genuinely new conversation has no previous baseline.
++    """
++    previous = previous or {name: 0 for name in _USAGE_COUNTERS}
++    if any(current[name] < previous[name] for name in _USAGE_COUNTERS):
++        raise agy.AgyError("AGY cumulative usage counters decreased; continuation discarded. Start a fresh request.")
++    delta = {name: current[name] - previous[name] for name in _USAGE_COUNTERS}
++    prompt = delta["input_tokens"] + delta["cache_read_tokens"]
++    output = delta["output_tokens"]
++    mapped: dict[str, Any] = {
++        "prompt_tokens": prompt, "completion_tokens": output,
++        "total_tokens": prompt + output,
++    }
++    if delta["cache_read_tokens"]:
++        mapped["prompt_tokens_details"] = {"cached_tokens": delta["cache_read_tokens"]}
++    if delta["thinking_tokens"]:
++        mapped["completion_tokens_details"] = {"reasoning_tokens": delta["thinking_tokens"]}
++    return mapped
++
++
++def _acknowledgement_key(message: dict[str, Any], session_scope: str) -> str:
++    calls = message.get("tool_calls") or []
++    if calls:
++        return "tool:" + str(calls[0].get("id") or "")
++    if session_scope and message.get("role") == "assistant":
++        return "text:" + _fingerprint([session_scope, _transcript_fingerprint([message])])
+     return ""
+ 
+ 
+-def run_completion(payload: dict[str, Any]) -> dict[str, Any]:
++def _take_continuation(messages: list[dict[str, Any]], request_fingerprint: str, session_scope: str = "") -> _Continuation | None:
++    # Only the latest assistant response can acknowledge the previous request.
++    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
++    key = _acknowledgement_key(last, session_scope)
++    if not key:
++        return None
++    with _CONTINUATIONS_LOCK:
++        state = _CONTINUATIONS.get(key)
++        if state is None or state.request_fingerprint != request_fingerprint:
++            return None
++        if len(messages) <= state.message_count:
++            return None
++        if _transcript_fingerprint(messages[:state.message_count]) != state.transcript_fingerprint:
++            return None
++        # An intervening assistant/system message is a different branch.
++        if any(m.get("role") not in ("tool", "user") for m in messages[state.message_count:]):
++            return None
++        del _CONTINUATIONS[key]
++        return state
++
++
++def _remember_continuation(messages, message, request_fingerprint, conversation_id, usage, session_scope=""):
++    key = _acknowledgement_key(message, session_scope)
++    if not key or not conversation_id:
++        return
++    expected = [*messages, message]
++    state = _Continuation(conversation_id, len(expected), _transcript_fingerprint(expected), request_fingerprint, usage)
++    with _CONTINUATIONS_LOCK:
++        _CONTINUATIONS[key] = state
++        while len(_CONTINUATIONS) > _MAX_CONTINUATIONS:
++            _CONTINUATIONS.popitem(last=False)
++
++
++def _utf8_slice(text: str, byte_limit: int, *, from_end: bool = False) -> str:
++    """Take a valid UTF-8 prefix or suffix without exceeding ``byte_limit``."""
++    if byte_limit <= 0:
++        return ""
++    encoded = text.encode("utf-8")
++    if len(encoded) <= byte_limit:
++        return text
++    chunk = encoded[-byte_limit:] if from_end else encoded[:byte_limit]
++    return chunk.decode("utf-8", errors="ignore")
++
++
++def _clip_middle(text: str, byte_limit: int, marker: str) -> str:
++    """Bound one field while retaining both its opening and most recent tail."""
++    if len(text.encode("utf-8")) <= byte_limit:
++        return text
++    marker_bytes = len(marker.encode("utf-8"))
++    content_budget = max(0, byte_limit - marker_bytes)
++    head_budget = content_budget // 4
++    tail_budget = content_budget - head_budget
++    return _utf8_slice(text, head_budget) + marker + _utf8_slice(text, tail_budget, from_end=True)
++
++
++def _bound_prompt(prefix: str, body: str, suffix: str) -> str:
++    """Keep both prompt anchors within AGY's reliable single-message window.
++
++    AGY silently truncates oversized stdin messages from the end before its
++    internal checkpointing pass. That can remove the repeated current request
++    and let an old task in history become the checkpoint's active work. Preserve
++    the start (tool schema/system instructions) and the end (recent messages),
++    with an explicit omission marker between them.
++    """
++    prompt = prefix + body + suffix
++    if len(prompt.encode("utf-8")) <= _MAX_AGY_PROMPT_BYTES:
++        return prompt
++
++    fixed_bytes = len((prefix + _OMITTED_CONTEXT + suffix).encode("utf-8"))
++    body_budget = max(0, _MAX_AGY_PROMPT_BYTES - fixed_bytes)
++    head_budget = body_budget * 3 // 5
++    tail_budget = body_budget - head_budget
++    bounded = (
++        prefix
++        + _utf8_slice(body, head_budget)
++        + _OMITTED_CONTEXT
++        + _utf8_slice(body, tail_budget, from_end=True)
++        + suffix
++    )
++    # The caller bounds its duplicated current-request anchor, so the fixed
++    # sections always fit. UTF-8 boundary recovery can only shrink each slice.
++    assert len(bounded.encode("utf-8")) <= _MAX_AGY_PROMPT_BYTES
++    return bounded
++
++
++def _render_request(messages, tools, state):
++    # AGY receives text, not actual OpenAI roles. Anchor the live request ahead
++    # of large history and repeat it after history so AGY's own compactor cannot
++    # mistake an old completed task for the current one. Tool rounds retain the
++    # current user target even when only the newly appended results are sent.
++    latest_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
++    target = translate.render_messages([latest_user]) if latest_user else "Continue using the latest tool results."
++    target = _clip_middle(target, _MAX_CURRENT_REQUEST_BYTES, _OMITTED_REQUEST)
++    preamble = (
++        "You are continuing a conversation managed by Hermes. Follow its system "
++        "instructions. Earlier requests and replies are conversation history; "
++        "do not repeat completed actions or answer an older request. Respond to "
++        "the CURRENT USER REQUEST, using the latest tool results.\n\n"
++        "# CURRENT USER REQUEST\n" + target
++    )
++    body = translate.render_messages(messages[state.message_count:] if state else messages)
++    if tools and state is None:
++        body = translate.build_tool_prompt(tools) + "\n\n" + body
++    section = "NEW MESSAGES / TOOL RESULTS" if state else "CONVERSATION CONTEXT (oldest to newest)"
++    prefix = preamble + "\n\n# " + section + "\n"
++    suffix = "\n\n# RESPOND TO THIS CURRENT REQUEST\n" + target
++    suffix += (
++        "\n\n# EXECUTION BOUNDARY\n"
++        "Do not use AGY-native tools or MCP servers. The functions above belong to "
++        "Hermes and are callable only by returning the JSON envelope; do not "
++        "execute them yourself. If the current user message is only a presence "
++        "or status check, answer it directly. Do not resume earlier tasks unless "
++        "the current user explicitly requests that."
++    )
++    return _bound_prompt(prefix, body, suffix)
++
++
++def run_completion(payload: dict[str, Any], *, session_scope: str = "") -> dict[str, Any]:
+     """Execute one chat-completions request and return an OpenAI response."""
+     messages = list(payload.get("messages") or [])
+     if not messages:
+@@ -63,16 +308,11 @@ def run_completion(payload: dict[str, Any]) -> dict[str, Any]:
+     if effort not in EFFORT_VALUES:
+         effort = ""
+ 
+-    key = _conversation_key(messages)
+-    conversation_id = _CONVERSATIONS.get(key, "")
+-
+-    if conversation_id:
+-        prompt = translate.render_latest_turn(messages)
+-    else:
+-        prompt = translate.render_messages(messages)
+-
+-    if tools:
+-        prompt = f"{translate.build_tool_prompt(tools)}\n\n---\n\n{prompt}"
++    tools = list(tools)
++    request_fingerprint = _fingerprint([model, tools, effort, session_scope])
++    state = _take_continuation(messages, request_fingerprint, session_scope)
++    conversation_id = state.conversation_id if state else ""
++    prompt = _render_request(messages, tools, state)
+ 
+     # --json-schema is deliberately not used for tool turns. Passing it makes
+     # agy ignore --agent and fall back to its default agent, which costs
+@@ -87,8 +327,10 @@ def run_completion(payload: dict[str, Any]) -> dict[str, Any]:
+         effort=effort,
+     )
+ 
+-    if result.conversation_id and key:
+-        _CONVERSATIONS[key] = result.conversation_id
++    active_conversation_id = result.conversation_id or conversation_id
++    current_usage = _usage_snapshot(result.usage)
++    previous_usage = state.usage if state and active_conversation_id == state.conversation_id else None
++    usage = _request_usage(current_usage, previous_usage)
+ 
+     message: dict[str, Any] = {"role": "assistant", "content": result.text or ""}
+     finish_reason = "stop"
+@@ -100,84 +342,34 @@ def run_completion(payload: dict[str, Any]) -> dict[str, Any]:
+ 
+         calls = translate.parse_tool_calls(structured)
+         if calls:
++            # The caller must echo this unpredictable acknowledgement to resume.
++            for call in calls:
++                call["id"] = f"call_agy_{uuid.uuid4().hex}"
+             message["tool_calls"] = calls
+             message["content"] = None
+             finish_reason = "tool_calls"
+         elif isinstance(structured, dict) and "content" in structured:
+             message["content"] = str(structured.get("content", ""))
+ 
++    _remember_continuation(messages, message, request_fingerprint, active_conversation_id, current_usage, session_scope)
++
+     return {
+         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+         "object": "chat.completion",
+         "created": int(time.time()),
+         "model": model,
+         "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+-        "usage": translate.map_usage(result.usage),
++        "usage": usage,
+     }
+ 
+ 
+ def stream_completion(payload: dict[str, Any]):
+-    """Yield OpenAI SSE chunk bodies as `agy` produces text.
++    """Buffer inference before emitting SSE so provider failures stay failures.
+ 
+-    Used only when the caller asked for streaming and declared no tools; a
+-    tool call cannot be decided until the reply is complete, so those turns
+-    fall back to the buffered path.
++    The HTTP handler also waits before sending headers. This deliberately gives
++    up live text deltas; it does not spend another model call.
+     """
+-    messages = context.ensure_context(list(payload.get("messages") or []))
+-    model = str(payload.get("model") or "").strip()
+-    effort = str(payload.get("reasoning_effort") or "").strip().lower()
+-    if effort not in EFFORT_VALUES:
+-        effort = ""
+-
+-    key = _conversation_key(messages)
+-    conversation_id = _CONVERSATIONS.get(key, "")
+-    prompt = (
+-        translate.render_latest_turn(messages)
+-        if conversation_id
+-        else translate.render_messages(messages)
+-    )
+-
+-    base = {
+-        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+-        "object": "chat.completion.chunk",
+-        "created": int(time.time()),
+-        "model": model,
+-    }
+-    usage: dict[str, Any] = {}
+-    started = False
+-
+-    for event in agy.stream(prompt, model=model, conversation_id=conversation_id, effort=effort):
+-        kind = event.get("event")
+-        if kind == "result":
+-            payload_result = event.get("result") or {}
+-            usage = payload_result.get("usage") or {}
+-            new_id = str(payload_result.get("conversation_id") or "")
+-            if new_id and key:
+-                _CONVERSATIONS[key] = new_id
+-            continue
+-        if kind != "step_update":
+-            continue
+-        update = event.get("step_update") or {}
+-        if update.get("step_type") != "agent_response":
+-            continue
+-        delta_text = update.get("text_delta")
+-        if not delta_text:
+-            continue
+-        delta: dict[str, Any] = {"content": str(delta_text)}
+-        if not started:
+-            delta = {"role": "assistant", **delta}
+-            started = True
+-        yield json.dumps(
+-            {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+-        )
+-
+-    yield json.dumps(
+-        {
+-            **base,
+-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+-            "usage": translate.map_usage(usage),
+-        }
+-    )
++    yield from _stream_chunks(run_completion(payload))
+ 
+ 
+ def _stream_chunks(response: dict[str, Any]) -> list[str]:
+@@ -244,7 +436,8 @@ class Handler(BaseHTTPRequestHandler):
+         self.end_headers()
+ 
+     def _send_error(self, status: int, message: str) -> None:
+-        self._send_json(status, {"error": {"message": message, "type": "invalid_request_error"}})
++        error_type = "rate_limit_error" if status == 429 else "invalid_request_error" if status < 500 else "server_error"
++        self._send_json(status, {"error": {"message": message, "type": error_type}})
+ 
+     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+         if self.path.rstrip("/") not in ("/v1/models", "/models"):
+@@ -253,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
+         try:
+             models = agy.list_models()
+         except agy.AgyError as exc:
+-            self._send_error(502, str(exc))
++            self._send_error(_agy_error_status(exc), str(exc))
+             return
+         self._send_json(
+             200,
+@@ -284,27 +477,21 @@ class Handler(BaseHTTPRequestHandler):
+ 
+         wants_stream = bool(payload.get("stream"))
+ 
+-        # True streaming only when no tools were declared: a tool call is not
+-        # decidable until the whole reply exists, so those turns stay buffered.
+-        if wants_stream and not payload.get("tools"):
+-            self._begin_sse()
+-            try:
+-                for chunk in stream_completion(payload):
+-                    self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+-                    self.wfile.flush()
+-            except (ValueError, agy.AgyError) as exc:
+-                error = json.dumps({"error": {"message": str(exc)}})
+-                self.wfile.write(f"data: {error}\n\n".encode("utf-8"))
+-            self.wfile.write(b"data: [DONE]\n\n")
+-            return
+-
++        # Buffer every request before sending headers, including no-tools SSE.
++        # A quota error must be HTTP 429, never a successful empty text stream.
+         try:
+-            response = run_completion(payload)
++            # This loopback transport hint is never accepted from a JSON body.
++            # It is only a lookup scope; transcript validation and atomic consume
++            # remain mandatory, including for auxiliary/delegate calls.
++            session_scope = (self.headers.get("X-Hermes-Session") or "").strip()
++            if len(session_scope) > 512:
++                raise ValueError("X-Hermes-Session exceeds 512 characters.")
++            response = run_completion(payload, session_scope=session_scope)
+         except ValueError as exc:
+             self._send_error(400, str(exc))
+             return
+         except agy.AgyError as exc:
+-            self._send_error(502, str(exc))
++            self._send_error(_agy_error_status(exc), str(exc))
+             return
+ 
+         if not wants_stream:
+diff --git a/hermes_antigravity/translate.py b/hermes_antigravity/translate.py
+index 87f6fc7..d6e5cdc 100644
+--- a/hermes_antigravity/translate.py
++++ b/hermes_antigravity/translate.py
+@@ -155,36 +155,30 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
+     if not text:
+         return None
+ 
+-    candidates: list[str] = []
+-    fence = "```"
+-    if fence in text:
+-        segments = text.split(fence)
+-        for segment in segments[1:]:
+-            body = segment
+-            if body.lstrip().lower().startswith("json"):
+-                body = body.lstrip()[4:]
+-            candidates.append(body)
+-    candidates.append(text)
+-
+-    for candidate in candidates:
+-        start = candidate.find("{")
+-        while start != -1:
+-            depth = 0
+-            for index in range(start, len(candidate)):
+-                if candidate[index] == "{":
+-                    depth += 1
+-                elif candidate[index] == "}":
+-                    depth -= 1
+-                    if depth == 0:
+-                        try:
+-                            parsed = json.loads(candidate[start : index + 1])
+-                        except json.JSONDecodeError:
+-                            break
+-                        if isinstance(parsed, dict):
+-                            return parsed
+-                        break
+-            start = candidate.find("{", start + 1)
+-    return None
++    # Decode the intact JSON envelope. Splitting on Markdown fences corrupts
++    # code strings that themselves contain ```json; counting braces likewise
++    # mistakes braces inside quoted code for structure. raw_decode understands
++    # JSON string escaping and gives the end of the complete outer object.
++    decoder = json.JSONDecoder()
++    start = text.find("{")
++    first_object = None
++    while start != -1:
++        try:
++            parsed, end = decoder.raw_decode(text, start)
++        except json.JSONDecodeError:
++            # Do not salvage a nested object from a malformed envelope. It may
++            # be a dict literal inside the intended function's code argument.
++            return first_object
++        if isinstance(parsed, dict):
++            if first_object is None:
++                first_object = parsed
++            if "tool_calls" in parsed or "content" in parsed:
++                return parsed
++        # Only inspect subsequent top-level objects, never a decoded string's
++        # interior. This also tolerates a harmless JSON preamble before a reply.
++        start = text.find("{", end)
++    return first_object
++
+ 
+ 
+ def parse_tool_calls(structured: dict[str, Any] | None) -> list[dict[str, Any]]:
+diff --git a/tests/test_barney_continuity.py b/tests/test_barney_continuity.py
+new file mode 100644
+index 0000000..aaf7faf
+--- /dev/null
++++ b/tests/test_barney_continuity.py
+@@ -0,0 +1,441 @@
++#!/usr/bin/env python3
++"""Offline adapter regressions: no Google calls, standard library only."""
++from __future__ import annotations
++
++import copy
++import http.client
++import json
++import threading
++import unittest
++from concurrent.futures import ThreadPoolExecutor
++from http.server import ThreadingHTTPServer
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from hermes_antigravity import agy, bridge, translate
++
++TOOLS = [{"type": "function", "function": {"name": "search", "description": "UNIQUE TOOL DESCRIPTION", "parameters": {"type": "object"}}}]
++
++
++def usage(input=100, output=10, cached=50, thinking=3):
++    return {"input_tokens": input, "output_tokens": output, "cache_read_tokens": cached, "thinking_tokens": thinking}
++
++
++def result(cid="conv-1", counters=None, tool=True):
++    return SimpleNamespace(conversation_id=cid, text="ok", status="SUCCESS",
++        structured_output={"tool_calls": [{"name": "search", "arguments": "{}"}]} if tool else None,
++        usage=usage() if counters is None else counters)
++
++
++class BridgeContinuityTest(unittest.TestCase):
++    def setUp(self):
++        bridge._CONTINUATIONS.clear()
++        self.calls = []
++        self.responses = []
++        def fake_run(prompt, **kwargs):
++            self.calls.append((prompt, kwargs))
++            return self.responses.pop(0) if self.responses else result(cid=f"conv-{len(self.calls)}")
++        self.patcher = patch.object(bridge.agy, "run", fake_run)
++        self.patcher.start()
++        self.addCleanup(self.patcher.stop)
++        self.first = [{"role": "system", "content": "system"}, {"role": "user", "content": "first"}]
++
++    def call(self, messages=None, session_scope="", **extra):
++        return bridge.run_completion({"model": "m", "messages": self.first if messages is None else messages, "tools": TOOLS, **extra}, session_scope=session_scope)
++
++    def followup(self, response, messages=None):
++        message = response["choices"][0]["message"]
++        return [*(self.first if messages is None else messages), message,
++            {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"], "content": "new result"}]
++
++    def test_exact_tool_acknowledgement_resumes_and_schema_is_sent_once(self):
++        self.responses = [result(), result(counters=usage(120, 14, 110, 4))]
++        first = self.call()
++        self.call(self.followup(first))
++        self.assertEqual(self.calls[1][1]["conversation_id"], "conv-1")
++        self.assertIn("UNIQUE TOOL DESCRIPTION", self.calls[0][0])
++        self.assertNotIn("UNIQUE TOOL DESCRIPTION", self.calls[1][0])
++        self.assertNotIn("System: system", self.calls[1][0])
++        self.assertIn("new result", self.calls[1][0])
++
++    def test_cumulative_usage_becomes_request_delta_with_cache_in_prompt(self):
++        self.responses = [result(), result(counters=usage(120, 14, 110, 4))]
++        first = self.call()
++        self.assertEqual(first["usage"]["prompt_tokens"], 150)
++        second = self.call(self.followup(first))["usage"]
++        self.assertEqual(second, {"prompt_tokens": 80, "completion_tokens": 4, "total_tokens": 84,
++            "prompt_tokens_details": {"cached_tokens": 60}, "completion_tokens_details": {"reasoning_tokens": 1}})
++
++    def test_missing_or_invalid_usage_is_not_reported_as_zero(self):
++        for counters in ({}, {"input_tokens": -1, "output_tokens": 2}, {"input_tokens": "bad", "output_tokens": 2}):
++            with self.subTest(counters=counters):
++                self.responses = [result(counters=counters)]
++                with self.assertRaises(agy.AgyError):
++                    self.call()
++
++    def test_new_remote_conversation_uses_new_counter_baseline(self):
++        self.responses = [result(), result(cid="new", counters=usage(2, 1, 0, 0))]
++        self.assertEqual(self.call(self.followup(self.call()))["usage"]["total_tokens"], 3)
++
++    def test_nonmonotonic_counters_fail_and_discard_resume(self):
++        self.responses = [result(), result(counters=usage(99, 11, 60, 4)), result()]
++        messages = self.followup(self.call())
++        with self.assertRaisesRegex(agy.AgyError, "counters decreased"):
++            self.call(messages)
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_identical_independent_openings_do_not_share(self):
++        first, second = self.call(), self.call()
++        self.assertEqual([kw["conversation_id"] for _, kw in self.calls], ["", ""])
++        self.assertNotEqual(first["choices"][0]["message"]["tool_calls"][0]["id"], second["choices"][0]["message"]["tool_calls"][0]["id"])
++
++    def test_text_only_histories_always_start_fresh(self):
++        self.responses = [result(tool=False), result(tool=False)]
++        self.call(tools=[])
++        self.call([*self.first, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}], tools=[])
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def text_followup(self, response, question="new topic"):
++        return [*self.first, response["choices"][0]["message"], {"role": "user", "content": question}]
++
++    def test_affinity_text_turn_reuses_only_acknowledged_conversation(self):
++        self.responses = [result(tool=False), result(tool=False, counters=usage(120, 12, 80, 4))]
++        first = self.call(session_scope="group-topic-1")
++        messages = self.text_followup(first, "second question")
++        messages[-2]["content"] = "  " + messages[-2]["content"] + "\n"
++        second = self.call(messages, session_scope="group-topic-1")
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "conv-1")
++        self.assertNotIn("System: system", self.calls[-1][0])
++        self.assertIn("second question", self.calls[-1][0])
++        self.assertEqual(second["usage"]["prompt_tokens"], 50)
++
++    def test_identical_independent_scopes_do_not_share_text_state(self):
++        self.responses = [result(cid="A", tool=False), result(cid="B", tool=False), result(cid="A", tool=False)]
++        a = self.call(session_scope="A")
++        self.call(session_scope="B")
++        self.call(self.text_followup(a), session_scope="A")
++        self.assertEqual([kw["conversation_id"] for _, kw in self.calls], ["", "", "A"])
++
++    def test_scope_does_not_override_divergent_or_compacted_history(self):
++        for change in ("content", "system", "scope", "model", "auxiliary"):
++            with self.subTest(change=change):
++                self.responses = [result(tool=False), result(tool=False)]
++                messages = self.text_followup(self.call(session_scope="same-root"))
++                if change == "content": messages[-2]["content"] = "different response"
++                if change == "system": messages[0] = {"role": "system", "content": "compacted"}
++                if change == "auxiliary": messages = [{"role": "user", "content": "summarize history"}]
++                self.call(messages, session_scope="different" if change == "scope" else "same-root", model="other" if change == "model" else "m")
++                self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_text_retry_consumes_state_once(self):
++        self.responses = [result(tool=False), result(tool=False), result(tool=False)]
++        messages = self.text_followup(self.call(session_scope="same"))
++        self.call(messages, session_scope="same")
++        self.call(messages, session_scope="same")
++        self.assertEqual([kw["conversation_id"] for _, kw in self.calls], ["", "conv-1", ""])
++
++    def test_concurrent_text_branches_only_one_mutates_remote_conversation(self):
++        self.responses = [result(tool=False)]
++        messages = self.text_followup(self.call(session_scope="same"))
++        barrier = threading.Barrier(2)
++        observed = []
++        def run(prompt, **kwargs):
++            observed.append(kwargs["conversation_id"])
++            barrier.wait(timeout=3)
++            return result(cid=kwargs["conversation_id"] or "new", counters=usage(150, 20, 100, 8), tool=False)
++        with patch.object(bridge.agy, "run", run), ThreadPoolExecutor(max_workers=2) as pool:
++            futures = [pool.submit(self.call, copy.deepcopy(messages), session_scope="same") for _ in range(2)]
++            for future in futures: future.result(timeout=5)
++        self.assertCountEqual(observed, ["conv-1", ""])
++
++    def test_large_cold_replay_and_tool_round_keep_current_request_explicit(self):
++        oversized = "BODY HEAD " + ("A" * 120000) + " MIDDLE SENTINEL " + ("B" * 120000) + " RECENT TAIL"
++        history = [*self.first, {"role": "assistant", "content": oversized}, {"role": "user", "content": "SELECT THE VARIATIONS YOURSELF 雪"}]
++        first = self.call(history)
++        prompt = self.calls[-1][0]
++        self.assertLessEqual(len(prompt.encode("utf-8")), bridge._MAX_AGY_PROMPT_BYTES)
++        self.assertGreaterEqual(prompt.count("SELECT THE VARIATIONS YOURSELF 雪"), 2)
++        self.assertIn("# EXECUTION BOUNDARY", prompt)
++        self.assertIn("Do not use AGY-native tools or MCP servers", prompt)
++        self.assertIn("# OMITTED MIDDLE CONTEXT", prompt)
++        self.assertIn("UNIQUE TOOL DESCRIPTION", prompt)
++        self.assertIn("BODY HEAD", prompt)
++        self.assertIn("RECENT TAIL", prompt)
++        self.assertNotIn("MIDDLE SENTINEL", prompt)
++        self.call(self.followup(first, history))
++        prompt = self.calls[-1][0]
++        self.assertIn("SELECT THE VARIATIONS YOURSELF 雪", prompt)
++        self.assertIn("new result", prompt)
++        self.assertNotIn("MIDDLE SENTINEL", prompt)
++
++    def test_oversized_current_request_is_clipped_in_the_middle_but_anchored_at_end(self):
++        request = "REQUEST HEAD " + ("á" * 50000) + " REQUEST MIDDLE " + ("雪" * 50000) + " REQUEST TAIL"
++        self.call([{"role": "system", "content": "system"}, {"role": "user", "content": request}])
++        prompt = self.calls[-1][0]
++        self.assertLessEqual(len(prompt.encode("utf-8")), bridge._MAX_AGY_PROMPT_BYTES)
++        self.assertGreaterEqual(prompt.count("REQUEST HEAD"), 2)
++        self.assertGreaterEqual(prompt.count("REQUEST TAIL"), 2)
++        self.assertNotIn("REQUEST MIDDLE", prompt)
++        self.assertEqual(prompt.count("middle of current request omitted"), 2)
++        self.assertIn("REQUEST TAIL\n\n# EXECUTION BOUNDARY", prompt)
++
++    def test_compacted_prefix_starts_fresh(self):
++        messages = self.followup(self.call())
++        messages[0] = {"role": "system", "content": "compacted"}
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_changed_tool_response_acknowledgement_starts_fresh(self):
++        messages = copy.deepcopy(self.followup(self.call()))
++        messages[-2]["tool_calls"][0]["function"]["arguments"] = '{"changed":true}'
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_changed_model_tools_or_effort_starts_fresh(self):
++        for extra in ({"model": "other"}, {"tools": []}, {"reasoning_effort": "high"}):
++            with self.subTest(extra=extra):
++                messages = self.followup(self.call())
++                self.call(messages, **extra)
++                self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_storage_metadata_and_empty_content_normalization_are_safe(self):
++        self.responses = [result(), result(counters=usage(110, 12, 60, 4))]
++        messages = copy.deepcopy(self.followup(self.call()))
++        messages[-2].update(content="", reasoning=None, timestamp=123, finish_reason="tool_calls")
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "conv-1")
++
++    def test_hermes_tool_call_metadata_still_resumes(self):
++        self.responses = [result(), result(counters=usage(110, 12, 60, 4))]
++        messages = copy.deepcopy(self.followup(self.call()))
++        call = messages[-2]["tool_calls"][0]
++        call["call_id"] = call["id"]
++        call["response_item_id"] = call["id"].replace("call_", "fc_", 1)
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "conv-1")
++
++    def test_hermes_canonical_json_arguments_resume_without_replaying_history(self):
++        first_result = result()
++        first_result.structured_output["tool_calls"][0]["arguments"] = '{"query": "current request", "nested": {"z": 1, "a": "é"}}'
++        self.responses = [first_result, result(counters=usage(110, 12, 60, 4))]
++        messages = copy.deepcopy(self.followup(self.call()))
++        fn = messages[-2]["tool_calls"][0]["function"]
++        fn["arguments"] = json.dumps(json.loads(fn["arguments"]), separators=(",", ":"), sort_keys=True)
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "conv-1")
++        self.assertIn("new result", self.calls[-1][0])
++        self.assertNotIn("UNIQUE TOOL DESCRIPTION", self.calls[-1][0])
++        self.assertNotIn("System: system", self.calls[-1][0])
++
++    def test_invalid_arguments_are_not_normalized_into_another_call(self):
++        for changed in ("{invalid ", "{}"):
++            with self.subTest(changed=changed):
++                first_result = result()
++                first_result.structured_output["tool_calls"][0]["arguments"] = "{invalid"
++                self.responses = [first_result, result()]
++                messages = copy.deepcopy(self.followup(self.call()))
++                messages[-2]["tool_calls"][0]["function"]["arguments"] = changed
++                self.call(messages)
++                self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_retry_cannot_resume_an_already_consumed_conversation(self):
++        self.responses = [result(), result(counters=usage(110, 12, 60, 4)), result(cid="fresh")]
++        messages = self.followup(self.call())
++        self.call(messages)
++        self.call(messages)
++        self.assertEqual(self.calls[1][1]["conversation_id"], "conv-1")
++        self.assertEqual(self.calls[2][1]["conversation_id"], "")
++
++    def test_failed_inference_discards_mutable_continuation(self):
++        messages = self.followup(self.call())
++        with patch.object(bridge.agy, "run", side_effect=agy.AgyError("interrupted")):
++            with self.assertRaises(agy.AgyError):
++                self.call(messages)
++        self.call(messages)
++        self.assertEqual(self.calls[-1][1]["conversation_id"], "")
++
++    def test_concurrent_forks_only_one_resumes(self):
++        messages = self.followup(self.call())
++        barrier = threading.Barrier(2)
++        observed = []
++        def run(prompt, **kwargs):
++            observed.append(kwargs["conversation_id"])
++            barrier.wait(timeout=3)
++            return result(cid=kwargs["conversation_id"] or "new", counters=usage(150, 20, 100, 8))
++        with patch.object(bridge.agy, "run", run), ThreadPoolExecutor(max_workers=2) as pool:
++            futures = [pool.submit(self.call, copy.deepcopy(messages)) for _ in range(2)]
++            for future in futures:
++                future.result(timeout=5)
++        self.assertCountEqual(observed, ["conv-1", ""])
++
++    def test_stream_function_never_yields_a_success_chunk_on_error(self):
++        with patch.object(bridge.agy, "run", side_effect=agy.AgyError("RESOURCE_EXHAUSTED")):
++            with self.assertRaises(agy.AgyError):
++                next(bridge.stream_completion({"model": "m", "messages": self.first}))
++
++
++class ToolEnvelopeParsingTest(unittest.TestCase):
++    def complete(self, text):
++        response = result(tool=False)
++        response.text = text
++        with patch.object(bridge.agy, "run", return_value=response):
++            return bridge.run_completion({"model": "m", "messages": [{"role": "system", "content": "system"}, {"role": "user", "content": "current task"}], "tools": TOOLS})
++
++    def test_embedded_markdown_fences_and_empty_dict_do_not_hide_tool_call(self):
++        # Regression case: a regex for Markdown JSON
++        # fences occurs BEFORE an empty Python dict inside execute_code args.
++        code = "import json, re\nraw_result = 'example'\njson_str = re.search(r'```json\\n(.*)\\n```', raw_result, re.DOTALL).group(1)\nitems = json.loads(json_str)\nunique_items = {}\nfor item in items:\n    sig = f\"{item['orderId']}_{item['title'][:50]}\"\n    unique_items[sig] = int(item['qty'])\nprint(sum(unique_items.values()))\n"
++        args = json.dumps({"code": code}, ensure_ascii=False)
++        envelope = {"tool_calls": [{"name": "execute_code", "arguments": args}], "content": ""}
++        text = "```json\n" + json.dumps(envelope, indent=2) + "\n```"
++        self.assertEqual(translate.extract_json_object(text), envelope)
++        response = self.complete(text)
++        self.assertEqual(response["choices"][0]["finish_reason"], "tool_calls")
++        message = response["choices"][0]["message"]
++        self.assertIsNone(message["content"])
++        self.assertEqual(len(message["tool_calls"]), 1)
++        self.assertEqual(message["tool_calls"][0]["function"], {"name": "execute_code", "arguments": args})
++
++    def test_braces_quotes_backticks_unicode_and_newlines_survive_exactly(self):
++        for code in ("print('}')", "print('{')", 'nested = {"content": "not the answer"}', "print('```json\n{}\n```')", "print('café 雪')\nprint(\"quoted\")"):
++            with self.subTest(code=code):
++                args = json.dumps({"code": code}, ensure_ascii=False)
++                envelope = {"content": "", "tool_calls": [{"name": "execute_code", "arguments": args}]}
++                text = "Here is the call:\n```json\n" + json.dumps(envelope, ensure_ascii=False) + "\n```"
++                self.assertEqual(translate.extract_json_object(text), envelope)
++                message = self.complete(text)["choices"][0]["message"]
++                self.assertEqual(message["tool_calls"][0]["function"]["arguments"], args)
++
++    def test_multiple_calls_are_extracted_once_with_distinct_acknowledgements(self):
++        envelope = {"tool_calls": [{"name": "search", "arguments": json.dumps({"query": q})} for q in ("first", "second")], "content": ""}
++        text = json.dumps(envelope)
++        message = self.complete(text + "\n" + text)["choices"][0]["message"]
++        self.assertEqual(len(message["tool_calls"]), 2)
++        self.assertNotEqual(message["tool_calls"][0]["id"], message["tool_calls"][1]["id"])
++        self.assertEqual([call["function"]["arguments"] for call in message["tool_calls"]], [call["arguments"] for call in envelope["tool_calls"]])
++
++    def test_malformed_or_non_tool_prose_is_not_reinterpreted_as_a_call(self):
++        for text in ("plain answer", "An example dict is {}.", 'Malformed {not_json {"content":"hidden"}}', '```json\n{"tool_calls": [broken], "content": ""}\n```'):
++            with self.subTest(text=text):
++                response = self.complete(text)
++                self.assertEqual(response["choices"][0]["finish_reason"], "stop")
++                self.assertEqual(response["choices"][0]["message"]["content"], text)
++
++    def test_valid_top_level_preamble_does_not_override_response(self):
++        envelope = {"content": "actual answer", "tool_calls": []}
++        self.assertEqual(translate.extract_json_object('{}\n```json\n' + json.dumps(envelope) + '\n```'), envelope)
++
++
++class AgyFailureTest(unittest.TestCase):
++    def run_cli(self, event, stderr="", returncode=0):
++        completed = SimpleNamespace(stdout=json.dumps(event), stderr=stderr, returncode=returncode)
++        with patch.object(agy, "resolve_command", return_value="agy"), patch.object(agy.subprocess, "run", return_value=completed):
++            return agy.run("tiny", model="m")
++
++    def test_error_result_exposes_quota_detail(self):
++        with self.assertRaises(agy.AgyError) as caught:
++            self.run_cli({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED: Individual quota reached"}})
++        self.assertEqual(bridge._agy_error_status(caught.exception), 429)
++
++    def test_missing_result_and_nonzero_exit_are_errors(self):
++        for event, rc in (({"event": "init"}, 0), ({"event": "result", "result": {"status": "SUCCESS"}}, 1)):
++            with self.subTest(event=event, rc=rc), self.assertRaises(agy.AgyError):
++                self.run_cli(event, returncode=rc)
++
++    def test_success_without_text_or_tool_output_fails_nonretryably(self):
++        with self.assertRaises(agy.AgyNoUsableResponse) as caught:
++            self.run_cli(
++                {"event": "result", "result": {"status": "SUCCESS", "usage": usage()}},
++                stderr='Print mode: soft-denying tool confirmation "CallMcpTool"',
++            )
++        self.assertIn("CallMcpTool", str(caught.exception))
++        self.assertEqual(bridge._agy_error_status(caught.exception), 422)
++
++    def test_passthrough_agent_excludes_default_and_inherited_mcp_tools(self):
++        provider_root = Path(bridge.__file__).resolve().parents[1]
++        definition = (provider_root / "agy-plugin/agents/hermes-passthrough.md").read_text()
++        for setting in (
++            "tools: []",
++            "inheritMcp: false",
++            "mcpServers: []",
++            "excludeDefaultComponents: true",
++            "subagent: false",
++            "commandExecutionPolicy: off",
++        ):
++            self.assertIn(setting, definition)
++
++
++class AgyStdinTest(unittest.TestCase):
++    def test_short_and_oversized_unicode_prompts_arrive_complete_over_stdin(self):
++        for text in ("tiny", "old history\n" * 20000 + "User: latest é request\nTool result: current result"):
++            with self.subTest(size=len(text)):
++                completed = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
++                    "event": "result", "result": {"status": "SUCCESS", "response": "current answer", "usage": usage()}}))
++                with patch.object(agy, "resolve_command", return_value="agy"), patch.object(agy.subprocess, "run", return_value=completed) as run:
++                    response = agy.run(text, model="m", conversation_id="existing", effort="high")
++                argv = run.call_args.args[0]
++                wire = run.call_args.kwargs["input"]
++                self.assertEqual(len(wire.splitlines()), 1)
++                self.assertEqual(json.loads(wire), {"event": "user", "message": {"content": text}})
++                self.assertEqual(argv[argv.index("--input-format") + 1], "stream-json")
++                self.assertEqual(argv[argv.index("--conversation") + 1], "existing")
++                self.assertEqual(argv[argv.index("--agent") + 1], agy.PASSTHROUGH_AGENT)
++                self.assertNotIn("-p", argv)
++                self.assertNotIn("--add-dir", argv)
++                self.assertNotIn(text, argv)
++                self.assertEqual(response.text, "current answer")
++
++    def test_low_level_stream_uses_same_validated_stdin_path(self):
++        event = {"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": usage()}}
++        completed = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(event))
++        with patch.object(agy, "resolve_command", return_value="agy"), patch.object(agy.subprocess, "run", return_value=completed) as run:
++            self.assertEqual(list(agy.stream("tail" * 50000, model="m")), [event])
++        self.assertEqual(json.loads(run.call_args.kwargs["input"])["message"]["content"], "tail" * 50000)
++
++
++class HttpErrorTest(unittest.TestCase):
++    def test_http_affinity_header_reaches_completion_for_json_and_sse(self):
++        server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            for stream in (False, True):
++                with self.subTest(stream=stream), patch.object(bridge.agy, "run", return_value=result(tool=False)), patch.object(bridge, "run_completion", wraps=bridge.run_completion) as completion:
++                    connection = http.client.HTTPConnection(*server.server_address, timeout=3)
++                    try:
++                        connection.request("POST", "/v1/chat/completions", json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": stream, "session_scope": "untrusted-body"}), {"Content-Type": "application/json", "X-Hermes-Session": "group-topic-1"})
++                        response = connection.getresponse()
++                        self.assertEqual(response.status, 200)
++                        response.read()
++                        self.assertEqual(completion.call_args.kwargs, {"session_scope": "group-topic-1"})
++                    finally: connection.close()
++        finally:
++            server.shutdown(); server.server_close(); thread.join(timeout=3)
++
++    def test_buffered_and_streaming_quota_errors_are_http429_before_headers(self):
++        server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            for stream in (False, True):
++                for tools in ([], TOOLS):
++                    with self.subTest(stream=stream, tools=bool(tools)), patch.object(bridge.agy, "run", side_effect=agy.AgyError("RESOURCE_EXHAUSTED: Individual quota reached")):
++                        connection = http.client.HTTPConnection(*server.server_address, timeout=3)
++                        try:
++                            connection.request("POST", "/v1/chat/completions", json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": stream, "tools": tools}), {"Content-Type": "application/json"})
++                            response = connection.getresponse()
++                            self.assertEqual(response.status, 429)
++                            self.assertEqual(response.getheader("Content-Type"), "application/json")
++                            self.assertEqual(json.loads(response.read())["error"]["type"], "rate_limit_error")
++                        finally:
++                            connection.close()
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join(timeout=3)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_latency.py b/tests/test_latency.py
+index b8f0752..d1334ea 100644
+--- a/tests/test_latency.py
++++ b/tests/test_latency.py
+@@ -103,57 +103,21 @@ class TestModelsCache:
+         assert agy._MODELS_CACHE is None
+ 
+ 
+-def _events():
+-    yield {"event": "init", "conversation_id": "conv-1"}
+-    yield {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Hel"}}
+-    yield {"event": "step_update", "step_update": {"step_type": "checkpoint", "text_delta": "skip"}}
+-    yield {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "lo"}}
+-    yield {
+-        "event": "result",
+-        "result": {"conversation_id": "conv-1", "status": "SUCCESS",
+-                   "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}},
+-    }
+-
+-
+-class TestStreamCompletion:
+-    @pytest.fixture(autouse=True)
+-    def stub(self, monkeypatch):
+-        monkeypatch.setattr(agy, "stream", lambda *a, **k: _events())
+-        monkeypatch.setattr(bridge.agy, "stream", lambda *a, **k: _events())
+-        bridge._CONVERSATIONS.clear()
+-
+-    def test_deltas_arrive_in_order(self):
++class TestBufferedStreaming:
++    def test_stream_uses_validated_buffered_completion(self, monkeypatch):
++        from types import SimpleNamespace
++        monkeypatch.setattr(bridge.agy, "run", lambda *a, **k: SimpleNamespace(
++            conversation_id="conv-1", text="Hello", structured_output=None,
++            usage={"input_tokens": 10, "output_tokens": 2}))
+         chunks = [json.loads(c) for c in bridge.stream_completion(
+             {"model": "m", "messages": [{"role": "user", "content": "hi"}]})]
+-
+-        text = "".join(
+-            c["choices"][0]["delta"].get("content", "") for c in chunks
+-        )
+-        assert text == "Hello"
+-
+-    def test_first_chunk_carries_the_role(self):
+-        chunks = [json.loads(c) for c in bridge.stream_completion(
+-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]})]
+-
+-        assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+-        assert "role" not in chunks[1]["choices"][0]["delta"]
+-
+-    def test_final_chunk_finishes_and_reports_usage(self):
+-        chunks = [json.loads(c) for c in bridge.stream_completion(
+-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]})]
+-
+-        final = chunks[-1]
+-        assert final["choices"][0]["finish_reason"] == "stop"
+-        assert final["usage"]["total_tokens"] == 12
+-
+-    def test_non_response_steps_are_skipped(self):
+-        chunks = [json.loads(c) for c in bridge.stream_completion(
+-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]})]
+-
+-        assert all("skip" not in json.dumps(c) for c in chunks)
+-
+-    def test_conversation_id_is_remembered(self):
+-        list(bridge.stream_completion(
+-            {"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+-
+-        assert "conv-1" in bridge._CONVERSATIONS.values()
++        assert chunks[0]["choices"][0]["delta"] == {"role": "assistant", "content": "Hello"}
++        assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
++        assert chunks[-1]["usage"]["total_tokens"] == 12
++
++    def test_error_never_yields_a_successful_chunk(self, monkeypatch):
++        def fail(*args, **kwargs):
++            raise agy.AgyError("RESOURCE_EXHAUSTED: Individual quota reached")
++        monkeypatch.setattr(bridge.agy, "run", fail)
++        with pytest.raises(agy.AgyError):
++            next(bridge.stream_completion({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))

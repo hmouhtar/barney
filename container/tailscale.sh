@@ -50,12 +50,4 @@ LINE="alias tailscale='tailscale --socket=$SOCK'"
 touch "$BASHRC"
 grep -qF "$LINE" "$BASHRC" 2>/dev/null || printf '\n# barney: talk to the userspace tailscaled\n%s\n' "$LINE" >> "$BASHRC"
 
-# 4. Publish the channel on the tailnet: https://<hostname>.<tailnet>.ts.net -> :8790.
-#    This is what makes the phone URL fixed -- re-asserted on every boot, and
-#    re-applying an unchanged serve config is a harmless no-op. Serve + HTTPS must
-#    be enabled once in the Tailscale admin console for the cert to provision.
-ts serve --bg --https=443 http://127.0.0.1:8790 >/tmp/tailscale-serve.log 2>&1 \
-  && echo "[barney] tailscale serve: https://$HOSTNAME_TS.<tailnet>.ts.net -> :8790" \
-  || echo "[barney] tailscale serve not set (enable Serve+HTTPS in admin console; see /tmp/tailscale-serve.log)"
-
 echo "[barney] tailscale: $(ts status 2>/dev/null | grep "$HOSTNAME_TS" | head -1 || echo 'not up')"

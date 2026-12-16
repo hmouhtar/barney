@@ -14,9 +14,8 @@ services:
     # Privileged: lets Barney run its OWN Docker daemon inside (Docker-in-Docker)
     # so it can build images and spin up per-project stacks. Rootless nesting is
     # blocked by Docker Desktop's kernel, so this is the working path. It grants
-    # power WITHIN the Docker Desktop Linux VM, NOT on your Mac -- the Mac is
-    # still reachable only through the explicit bind mounts below. Accepted
-    # trade-off: the in-container agent is no longer locked out of root.
+    # power within the Docker Desktop Linux VM. On native Linux, the host kernel
+    # is shared directly. This is not a strong security boundary on either host.
     privileged: true
 
     volumes:
@@ -46,14 +45,12 @@ services:
       # - ${HOME}/path/to/your-project:/workspace/your-project   # mount your own project into the sandbox
 
     ports:
-      # Phone endpoint (barney-channel). Token-gated; the tunnel exposes it.
-      - "127.0.0.1:8790:8790"
       # noVNC - watch and click along with Chrome at http://localhost:6080/vnc.html
       - "127.0.0.1:6080:6080"
+      # Hermes dashboard. Host-loopback only; Hermes also requires its own login.
+      - "127.0.0.1:9119:9119"
 
     environment:
-      # Gates everything the channel serves: page, WebSocket, /tts, /progress.
-      - BARNEY_TOKEN=${BARNEY_TOKEN:-}
       - DISPLAY=:99
       # Left empty on purpose. OAuth in a headless container can't refresh (a
       # known Claude Code limitation) and setup-tokens get revoked, so instead a
@@ -62,6 +59,14 @@ services:
       # /home/node/.claude/.credentials.json every ~20 min, keeping Barney on the
       # Max plan. Set this only to force a specific token; empty = file creds.
       - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # Runtime: hermes is the only runtime. Hermes keeps the dashboard and
+      # scheduled jobs. The Telegram bridge polls the bot token.
+      - BARNEY_RUNTIME=${BARNEY_RUNTIME:-hermes}
+      # The Hermes bootstrap writes these values to the Hermes profile.
+      - BARNEY_TELEGRAM_BOT_TOKEN=${BARNEY_TELEGRAM_BOT_TOKEN:-}
+      - BARNEY_TELEGRAM_OWNER_ID=${BARNEY_TELEGRAM_OWNER_ID:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
 
     command: ["sleep", "infinity"]
 

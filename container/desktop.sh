@@ -50,7 +50,7 @@ alive "chromium.*remote-debugging" || {
   # Closing the last tab takes the DevTools HTTP server down with it, so keep a
   # real start page rather than about:blank, which Chrome may treat as closable.
   chromium \
-    --no-sandbox --disable-dev-shm-usage --disable-gpu \
+    --no-sandbox --disable-dev-shm-usage --disable-gpu --password-store=basic \
     --remote-debugging-port=9222 \
     --remote-allow-origins='*' \
     --user-data-dir="$HOME/.chrome-profile" \
@@ -60,18 +60,4 @@ alive "chromium.*remote-debugging" || {
   sleep 3
 }
 
-alive "kokoro.*tts.py|tts.py" || {
-  # Prefer Barney's mounted TTS script so his edits apply on restart.
-  KTTS=/opt/kokoro/tts.py
-  [ -f /workspace/src/container/kokoro-tts.py ] && KTTS=/workspace/src/container/kokoro-tts.py
-  /opt/kokoro/bin/python "$KTTS" >/tmp/kokoro.log 2>&1 &
-}
-
-# Whisper STT - transcribes the audio the phone records with getUserMedia.
-alive "whisper.*stt.py|stt.py" || {
-  WSTT=/opt/whisper/stt.py
-  [ -f /workspace/src/container/whisper-stt.py ] && WSTT=/workspace/src/container/whisper-stt.py
-  /opt/whisper/bin/python "$WSTT" >/tmp/whisper.log 2>&1 &
-}
-
-echo "[barney] desktop up - noVNC on :6080, Chrome debug on :9222, Kokoro on :8791, Whisper on :8792"
+echo "[barney] desktop up - noVNC on :6080, Chrome debug on :9222"
